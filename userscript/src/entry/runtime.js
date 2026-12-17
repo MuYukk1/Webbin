@@ -34,7 +34,7 @@ export function openScriptLibrary() {
         const target = new URL(endpoint.trim());
         if (target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash)
           throw new Error("请输入 HTTPS Worker 根地址");
-        const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后请另行开启自动上传。");
+        const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后新收藏将自动同步到此账号。");
         if (!token?.trim()) return;
         return lib.action(name, {endpoint:target.origin,token});
       }

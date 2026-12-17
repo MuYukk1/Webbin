@@ -12,6 +12,7 @@ const marker = "// ==/UserScript==";
 if (!version || !source.includes(marker)) throw new Error("无法读取 Webbin 脚本的版本或入口。");
 manifest.version = version;
 const body = source.slice(source.indexOf(marker) + marker.length)
+  .replace('"__WEBBIN_VERSION__"', JSON.stringify(version))
   .replace("/* WEBBIN_RUNTIME */", "return { createStoragePanel, createBiliCapture };");
 
 const options = { bundle: true, format: "iife", platform: "browser", target: "chrome116", write: false, absWorkingDir: dir };

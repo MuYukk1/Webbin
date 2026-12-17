@@ -9,7 +9,7 @@ const library = createLibrary(createLocalStore(), async (endpoint, token, path, 
     headers: {"content-type":"application/json","x-token":token},
     body: body ? JSON.stringify(body) : undefined, signal:AbortSignal.timeout(30000),
   });
-  return {status:response.status, data:await response.json().catch(() => ({}))};
+  return {status:response.status, retryAfter:response.headers.get("retry-after"), data:await response.json().catch(() => ({}))};
 });
 const INTERNAL_TOKEN = "extension-internal";
 const running = new Map();
@@ -58,7 +58,11 @@ async function run(request, signal, settingsPage) {
     if (!settingsPage) throw new Error("请在扩展设置页保存 AI 配置。");
     if (request.body?.api_base) webUrl(request.body.api_base);
   }
+  const isCollectionRoute = /^\/api\/(?:save|items|item\/[a-f0-9]+|groups|group\/assign|kb\/metadata)$/.test(url.pathname);
   const handle = async () => {
+    if (isCollectionRoute) {
+      return library.api(method, url.pathname + url.search, request.body || {});
+    }
     const response = await routes.fetch(new Request(url, {
       method, signal,
       headers: { "content-type": "application/json", "x-token": INTERNAL_TOKEN },

@@ -5,6 +5,8 @@ import { build } from "esbuild";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const source = (await readFile(new URL("../userscript/src/entry/panel.js", import.meta.url), "utf8")).replace(/\r\n/g,"\n");
+const version = source.match(/^\/\/\s+@version\s+([\d.]+)\s*$/m)?.[1];
+if (!version || !source.includes('"__WEBBIN_VERSION__"')) throw Error("无法生成脚本版本回退值");
 const marker = "/* WEBBIN_RUNTIME */";
 if (source.split(marker).length !== 2) throw Error("缺少唯一的运行时入口");
 const result = await build({
@@ -19,7 +21,7 @@ const result = await build({
     },
   }],
 });
-const output = source.replace(marker, () => result.outputFiles[0].text + "\n    return WebbinRuntime;");
+const output = source.replace('"__WEBBIN_VERSION__"', JSON.stringify(version)).replace(marker, () => result.outputFiles[0].text + "\n    return WebbinRuntime;");
 const file = new URL("../userscript/webbin.user.js", import.meta.url);
 if (process.argv.includes("--check")) {
   if ((await readFile(file,"utf8")).replace(/\r\n/g,"\n") !== output) throw Error("请运行 npm run script:build 并提交安装文件。");

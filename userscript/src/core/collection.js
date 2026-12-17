@@ -198,7 +198,10 @@ export async function collection(KV, method, path, body, params) {
     for (const id of ids) {
       const it = await KV.get("item:" + id, "json");
       if (!it) { fail++; continue; }
+      const ts = Date.now();
       it.group_id = gid;
+      it.group_updated_at = ts;
+      it.updated_at = Math.max(it.updated_at || 0, ts);
       await KV.put("item:" + id, JSON.stringify(it));
       ok++;
     }

@@ -238,6 +238,15 @@
       ["path", { d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" }],
       ["path", { d: "m2 2 20 20" }],
     ],
+    device: [
+      ["rect", { width: "18", height: "12", x: "3", y: "4", rx: "2" }],
+      ["line", { x1: "2", x2: "22", y1: "20", y2: "20" }],
+    ],
+    cloudUp: [
+      ["path", { d: "M12 13v8" }],
+      ["path", { d: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242" }],
+      ["path", { d: "m8 17 4-4 4 4" }],
+    ],
   };
 
   function svgIcon(name, size = 14) {
@@ -331,6 +340,7 @@
   --wi-ok-soft: ${C.okSoft};
   --wi-pill-shadow: ${C.pillShadow};
   --wi-card-shadow: ${C.cardShadow};
+  --wi-card-shadow-hover: ${C.cardShadowHover};
 }
 [data-wi-ui] *, [data-wi-ui] *::after { box-sizing: border-box; }
 [data-wi-ui] button, [data-wi-ui] input, [data-wi-ui] select, [data-wi-ui] textarea { font-family: inherit; }
@@ -1520,7 +1530,7 @@
     return base ? base + "/userscript.user.js" : "";
   };
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.9.4";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "__WEBBIN_VERSION__";
   let versionCache = null;
 
   function renderVersionFooter(el, v) {
@@ -2491,7 +2501,7 @@
       display: "none", position: "sticky", bottom: "6px", "z-index": "20",
       width: "fit-content", "max-width": "100%", margin: "12px auto 0",
       background: REDUCE_TRANSPARENCY ? C.surface : rgbaOf(C.surface, 0.94),
-      padding: "5px 10px", "border-radius": "9999px",
+      padding: "6px 12px", "border-radius": "22px",
       border: `1px solid ${C.borderStrong}`, "box-shadow": C.cardShadowHover,
       "align-items": "center", "justify-content": "center", gap: "2px", "flex-wrap": "wrap",
     });
@@ -2702,17 +2712,31 @@
       renderBar();
     }
 
+    let listAccountConnected = false;
+
     function refreshItems(manual = false) {
       refreshBtn.disabled = true;
       loadStatus.style.setProperty("color", C.sub);
       loadStatus.style.setProperty("display", "none");
       loadStatus.textContent = savedItemsCache ? "已显示本地缓存,正在刷新…" : "正在加载最新资料…";
-      return gmFetch("GET", "/api/items")
-        .then(({ items: remote }) => {
+      const path = library && manual ? "/api/items?sync=1" : "/api/items";
+      return gmFetch("GET", path)
+        .then(({ items: remote, connected }) => {
           if (connectionVersion !== savedConnectionVersion) return;
+          listAccountConnected = !!library && connected === true;
           mergeRemoteItems(remote);
           loadStatus.style.setProperty("display", "none");
           loadStatus.textContent = "已更新 · " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+          if (library && connected && !manual) {
+            gmFetch("GET", "/api/items?sync=1").then(({ items: synced, connected: still }) => {
+              if (connectionVersion !== savedConnectionVersion || !listEl.isConnected) return;
+              listAccountConnected = still === true;
+              mergeRemoteItems(synced);
+              loadGroups(true).then(() => {
+                if (connectionVersion === savedConnectionVersion && listEl.isConnected) renderGroupFilter();
+              }).catch(() => {});
+            }).catch(() => { /* 离线时继续展示本地缓存 */ });
+          }
         })
         .catch((e) => {
           if (connectionVersion !== savedConnectionVersion) return;
@@ -2802,7 +2826,7 @@
       let offset = 0;
       function more() {
         const next = visible.slice(offset, offset + 50);
-        for (const it of next) listEl.append(renderListItem(it, renderBar));
+        for (const it of next) listEl.append(renderListItem(it, renderBar, listAccountConnected));
         offset += next.length;
         if (offset < visible.length) {
           const button = mkBtn(`加载更多（${offset}/${visible.length}）`, undefined, false, () => {
@@ -2873,7 +2897,11 @@
         return;
       }
 
+      const selectedLocalIds = library && listAccountConnected
+        ? visible.filter((it) => selectedIds.has(it.id) && it.origin === "local").map((it) => it.id)
+        : [];
       const defs = [
+        ...(selectedLocalIds.length ? [["toCloud", "移入云端", C.accent, true, () => batchMoveToCloud(selectedLocalIds)]] : []),
         ["sum", "AI 总结", undefined, false, batchSummarize],
         ["chat", "就这些聊", C.accent, true, batchChat],
         ["move", "移动到分组", undefined, false, batchMoveStart],
@@ -2944,6 +2972,23 @@
       saveChatState();
       switchTab("chat");
       toast(`新会话:已注入 ${ids.length} 条资料摘要,上一会话已存入历史`);
+    }
+
+    function batchMoveToCloud(ids) {
+      if (!library || batchBusy || !ids.length) return;
+      if (!confirm(`将选中的 ${ids.length} 条仅本机资料移入当前云端账号统一管理？`)) return;
+      batchBusy = true;
+      renderBar();
+      library.action("moveToAccount", { ids })
+        .then(() => {
+          for (const id of ids) selectedIds.delete(id);
+          toast(`已将 ${ids.length} 条资料移入当前账号 ✓`);
+        })
+        .catch((e) => toast("移入失败: " + e.message, true))
+        .finally(() => {
+          batchBusy = false;
+          if (currentTab === "list") switchTab("list");
+        });
     }
 
     function clearSelection() {
@@ -3087,7 +3132,7 @@
     return cb;
   }
 
-  function renderListItem(it, onChange) {
+  function renderListItem(it, onChange, showOrigin = false) {
     const grid = savedListView === "grid";
     const isBili = it.type === "bilibili";
     const date = new Date(it.created_at).toLocaleDateString("zh-CN");
@@ -3135,6 +3180,18 @@
       color: isBili ? "#0ea5e9" : "#6366f1",
     }, svgIcon(isBili ? "tv" : "file", 10));
     const moreIcon = h("span", { color: C.muted, "flex-shrink": "0", display: "inline-flex" }, svgIcon("more", 15));
+    let originIcon = null;
+    if (showOrigin && it.origin === "local") {
+      originIcon = h("span", {
+        color: C.muted, display: "inline-flex", "align-items": "center", "flex-shrink": "0",
+      }, svgIcon("device", 12));
+      originIcon.title = "仅保存在本机，未归入云端账号";
+    } else if (showOrigin && (it.sync_state === "pending_create" || it.sync_state === "pending_patch")) {
+      originIcon = h("span", {
+        color: C.accent, display: "inline-flex", "align-items": "center", "flex-shrink": "0",
+      }, svgIcon("cloudUp", 12));
+      originIcon.title = "等待同步到云端";
+    }
 
     if (grid) {
       const cleanSummary = it.summary
@@ -3170,7 +3227,7 @@
           h("div", { display: "flex", "align-items": "center", gap: "5px", "min-width": "0", overflow: "hidden" },
             siteBadge,
             h("span", { overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }, `${it.site} · ${groupName}`)),
-          link),
+          h("span", { display: "inline-flex", "align-items": "center", gap: "4px", "flex-shrink": "0" }, originIcon, link)),
       );
       row.append(well, textBlock);
     } else {
@@ -3183,7 +3240,7 @@
         h("div", { "font-size": "12px", color: C.sub, "margin-top": "2px", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" },
           `${it.site}  ·  ${primaryTag}${it.status === "archived" ? "  ·  ✅ 已归档" : ""}`),
       );
-      row.append(cb, textBlock, moreIcon);
+      row.append(cb, textBlock, originIcon, moreIcon);
     }
     row.tabIndex = 0;
     row.setAttribute("aria-label", "查看详情: " + it.title);
@@ -3462,6 +3519,7 @@
     const sync = getRuntime().createStoragePanel({
       extension: !!localMode, getInfo: () => library.info(),
       action: (name, payload) => library.action(name, payload),
+      onChanged: () => { groupsLoaded = false; groupsPromise = null; savedItemsCache = null; },
       makeButton: (label, onClick, variant) => mkBtn(label,
         variant === "danger" ? C.danger : undefined, variant === "primary", onClick),
       playAnim,

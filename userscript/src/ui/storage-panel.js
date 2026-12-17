@@ -10,38 +10,38 @@ const KIND_LABELS = [
 ];
 
 const ALLOWED_ACTIONS = new Set([
-  "recount", "configure", "auto", "uploadAll", "pause", "resume", "retry", "disconnect",
+  "recount", "configure", "sync", "moveToAccount", "pause", "resume", "retry", "disconnect",
 ]);
 
 const PENDING_TEXT = {
   recount: "正在重新核算…",
   configure: "正在调起外部配置…",
-  auto: "正在更新自动上传…",
-  uploadAll: "正在补传历史资料…",
-  pause: "正在暂停上传…",
-  resume: "正在继续上传…",
+  sync: "正在同步云端账号…",
+  moveToAccount: "正在移入当前账号…",
+  pause: "正在暂停同步…",
+  resume: "正在继续同步…",
   retry: "正在重试失败项…",
-  disconnect: "正在断开连接…",
+  disconnect: "正在断开连接并清理账号缓存…",
 };
 
 const DONE_TEXT = {
   recount: "已重新核算用量。",
   configure: "已调起外部配置。",
-  auto: "自动上传设置已更新。",
-  uploadAll: "已开始补传历史资料。",
-  pause: "已暂停上传。",
-  resume: "已继续上传。",
+  sync: "已与云端账号同步。",
+  moveToAccount: "已移入当前账号并开始同步。",
+  pause: "已暂停同步。",
+  resume: "已继续同步。",
   retry: "已开始重试失败项。",
-  disconnect: "已断开连接。",
+  disconnect: "已断开连接并清理账号缓存，仅本机资料已保留。",
 };
 
 const ACTION_LABELS = {
   recount: "重新核算",
   configure: "调起外部配置",
-  auto: "更新自动上传",
-  uploadAll: "补传历史资料",
-  pause: "暂停上传",
-  resume: "继续上传",
+  sync: "立即同步",
+  moveToAccount: "移入当前账号",
+  pause: "暂停同步",
+  resume: "继续同步",
   retry: "重试失败项",
   disconnect: "断开连接",
 };
@@ -99,7 +99,7 @@ function safeEndpoint(value) {
   }
 }
 
-export function createStoragePanel({ getInfo, action, extension, makeButton, playAnim } = {}) {
+export function createStoragePanel({ getInfo, action, extension, makeButton, playAnim, onChanged } = {}) {
   if (typeof getInfo !== "function") throw new TypeError("createStoragePanel 需要 getInfo 函数");
   if (typeof action !== "function") throw new TypeError("createStoragePanel 需要 action 函数");
   const doc = globalThis.document;
@@ -132,7 +132,7 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
 
   const root = el("details", { class: "wi-storage-panel", "data-wi-storage-panel": "1" });
   const meta = el("span", { class: "wi-sp-meta" });
-  root.append(el("summary", null, el("span", null, "存储与上传"), meta));
+  root.append(el("summary", null, el("span", null, "存储与同步"), meta));
   let body = null;
 
   const button = (label, onClick, options = {}) => {
@@ -145,7 +145,7 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     else if (options.variant === "danger") node.className += " wi-local-danger";
     if (options.title) node.title = options.title;
     if (options.pressed != null) node.setAttribute("aria-pressed", String(options.pressed));
-    node.disabled = Boolean(busy || options.disabled);
+    node.disabled = Boolean((busy && !options.allowBusy) || options.disabled);
     return node;
   };
 
@@ -156,16 +156,19 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
       count: toNumber(src.count),
       bytes: toNumber(src.bytes),
       byKind,
-      pending: toNumber(src.pending),
-      pendingBytes: toNumber(src.pendingBytes),
-      historyIds: Array.isArray(src.historyIds) ? src.historyIds : [],
-      historyBytes: toNumber(src.historyBytes),
+      localCount: toNumber(src.localCount) ?? 0,
+      localBytes: toNumber(src.localBytes) ?? 0,
+      localIds: Array.isArray(src.localIds) ? src.localIds : [],
+      accountCount: toNumber(src.accountCount) ?? 0,
+      pending: toNumber(src.pending) ?? 0,
+      pendingBytes: toNumber(src.pendingBytes) ?? 0,
+      unsyncedCount: toNumber(src.unsyncedCount) ?? 0,
       session: src.session,
-      failed: toNumber(src.failed),
-      uploaded: toNumber(src.uploaded),
+      failed: toNumber(src.failed) ?? 0,
+      failures: Array.isArray(src.failures) ? src.failures : [],
+      waitMs: toNumber(src.waitMs) ?? 0,
       connected: src.connected === true,
       endpoint: safeEndpoint(src.endpoint),
-      auto: src.auto === true,
       paused: src.paused === true,
       running: src.running === true,
       lastError: toText(src.lastError),
@@ -196,7 +199,6 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
       });
   }
 
-  // 动作失败只渲染错误，不再读取;成功才刷新一次
   function run(name, payload) {
     if (busy) return Promise.resolve();
     if (!ALLOWED_ACTIONS.has(name)) {
@@ -214,6 +216,7 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
       .then(() => {
         busy = "";
         notice = { text: DONE_TEXT[name], isError: false };
+        if (["sync", "moveToAccount", "disconnect"].includes(name)) onChanged?.();
         return refresh();
       })
       .catch((error) => {
@@ -228,29 +231,19 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     pendingConfirm = spec;
     notice = null;
     render();
+    body?.querySelector?.(".wi-sp-confirm")?.scrollIntoView?.({ block: "nearest" });
   }
 
-  const uploadSpec = (v) => ({
-    name: "uploadAll",
-    payload: { ids: v.historyIds, session: v.session },
-    title: "确认补传历史资料",
+  const moveSpec = (v) => ({
+    name: "moveToAccount",
+    payload: { ids: v.localIds, session: v.session },
+    title: "确认移入当前账号",
     lines: [
-      `将把 ${v.historyIds.length} 条历史资料（约 ${formatBytes(v.historyBytes)}）发送到 ${v.endpoint}。`,
-      "默认只上传开启之后新增的资料，历史补传需要你手动确认。",
-      "上传失败不影响本机资料，可稍后重试。",
+      `将把 ${v.localIds.length} 条仅本机资料（约 ${formatBytes(v.localBytes)}）移入 ${v.endpoint}。`,
+      "移入后归属该云端账号多端统一管理，同名分组会自动合并。",
+      "若网络暂时异常，资料会安全保留在待同步队列中，不会丢失。",
     ],
-    confirmLabel: "确认补传历史",
-  });
-
-  const autoOnSpec = () => ({
-    name: "auto",
-    payload: { enabled: true },
-    title: "确认开启自动上传",
-    lines: [
-      "开启后，今后新增的资料会自动上传到已连接的 Cloudflare。",
-      "历史资料不会补传，需要时请手动补传。",
-    ],
-    confirmLabel: "确认开启",
+    confirmLabel: "确认移入",
   });
 
   const retrySpec = (v) => ({
@@ -258,20 +251,22 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     payload: undefined,
     title: "确认重试失败项",
     lines: [
-      `将重新发送 ${formatCount(v.failed)} 条上传失败的资料。`,
-      "已经成功的条目不会重复上传。",
+      `将重新同步 ${formatCount(v.failed)} 条失败的任务。`,
+      "已经同步成功的条目不会重复上传。",
     ],
     confirmLabel: "确认重试",
   });
 
-  const disconnectSpec = () => ({
+  const disconnectSpec = (v) => ({
     name: "disconnect",
-    payload: undefined,
+    payload: { keepUnsynced: true },
     title: "确认断开连接",
     lines: [
-      "断开后停止上传，本机资料全部保留。",
-      "已经上传到云端的资料不会删除。",
-      "未完成的待传任务会暂停，重新连接后可继续。",
+      "断开后将退出当前云端账号，并清理本机上的云端账号缓存（云端资料完好保留，重连即可恢复）。",
+      "仅本机资料全部保留，不受影响。",
+      ...(v.unsyncedCount > 0
+        ? [`当前有 ${formatCount(v.unsyncedCount)} 条离线新收藏尚未上传，断开后将自动转存回「仅本机」保留。`]
+        : []),
     ],
     confirmLabel: "确认断开",
   });
@@ -284,7 +279,7 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     else if (v.failed) parts.push(`${formatCount(v.failed)} 条失败`);
     else if (v.warning || v.lastError) parts.push("有提醒");
     else if (v.connected && v.paused) parts.push("已暂停");
-    else if (v.connected && v.pending) parts.push(`待传 ${formatCount(v.pending)} 条`);
+    else if (v.connected && v.pending) parts.push(`待同步 ${formatCount(v.pending)} 条`);
     else if (v.connected) parts.push("已连接");
     return parts.join(" · ");
   }
@@ -302,62 +297,72 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
         el("h3", null, "本机用量"),
         el("div", { class: "wi-local-actions" },
           button("重新核算", () => run("recount"), { title: "按现有条目重新统计条数与字节" }),
-          button("刷新", () => refresh(), { title: "更新用量和上传进度" }))),
+          button("刷新", () => refresh(), { title: "更新用量和同步进度" }))),
       breakdown.length ? el("ul", { class: "wi-sp-kinds" }, ...breakdown) : null,
       el("p", { class: "wi-sp-note" }, `估算 ${bytes || "—"}，不等于设备实际磁盘占用。`));
   }
 
-  function uploadRow(v) {
+  function accountRow(v) {
     const lines = [];
     const actions = el("div", { class: "wi-local-actions" });
     if (v.connected) {
-      const state = v.paused ? "上传已暂停" : v.running ? "正在上传…" : "已连接 Cloudflare";
+      const state = v.paused ? "同步已暂停" : v.running ? "正在同步…" : "已连接 Cloudflare";
       lines.push(el("p", null, [state, v.endpoint].filter(Boolean).join(" · ")));
+      const parts = [`账号资料 ${formatCount(v.accountCount)} 条`];
+      if (v.localCount > 0) parts.push(`仅本机 ${formatCount(v.localCount)} 条`);
+      if (v.pending > 0) parts.push(`待同步 ${formatCount(v.pending)} 条`);
+      lines.push(el("p", null, parts.join(" · ")));
     } else {
-      lines.push(el("p", null, "未连接，资料只保存在本机。"));
+      lines.push(el("p", null, "未连接，收藏仅保存在本机。"));
     }
-    if (v.connected || v.pending || v.failed || v.uploaded) {
-      const pending = v.pendingBytes ? `（约 ${formatBytes(v.pendingBytes)}）` : "";
-      lines.push(el("p", null, `已上传 ${formatCount(v.uploaded)} 条 · 待传 ${formatCount(v.pending)} 条${pending}`));
-    }
-    if (v.failed) lines.push(el("p", { class: "wi-sp-error" }, `${formatCount(v.failed)} 条上传失败，可重试。`));
+    if (v.failed) lines.push(el("p", { class: "wi-sp-error" }, `${formatCount(v.failed)} 条同步失败，可重试。`));
     if (v.lastError) lines.push(el("p", { class: "wi-sp-error" }, `最近错误：${v.lastError}`));
+    if (v.connected && v.waitMs > 0 && v.pending) {
+      lines.push(el("p", null, `同步间隔中，约 ${Math.ceil(v.waitMs / 1000)} 秒后再试。`));
+    }
+    if (v.failed && v.failures.length) {
+      lines.push(el("details", null,
+        el("summary", null, "查看失败项（最多 5 条）"),
+        ...v.failures.map((row) => el("p", null, [row.title, row.reason].join(" · ")))));
+    }
     if (v.warning) lines.push(el("p", { class: "wi-sp-error" }, v.warning));
 
     if (v.connected) {
-      lines.push(el("p", { class: "wi-sp-hint" }, "自动上传仅适用于开启后新增的资料，历史资料不会自动补传。"));
       lines.push(el("p", { class: "wi-sp-hint" }, isExtension
-        ? "扩展可在后台继续上传。点「刷新」查看进度。"
-        : "关闭网页会中断上传，再次打开面板时恢复。点「刷新」查看进度。"));
-      actions.append(
-        button(v.auto ? "自动上传：已开启" : "自动上传：已关闭", () => {
-          if (v.auto) run("auto", { enabled: false });
-          else ask(autoOnSpec());
-        }, { pressed: v.auto, title: "切换今后新增资料的自动上传" }),
-        button("补传历史资料", () => ask(uploadSpec(v)), {
-          variant: "primary", disabled: !v.historyIds.length,
-          title: !v.historyIds.length ? "没有未入队的历史资料" : "需要确认后才会补传历史",
+        ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。"
+        : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
+      actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
+      if (v.localIds.length > 0) {
+        actions.append(button(`移入当前账号（${v.localIds.length}）`, () => ask(moveSpec(v)), {
+          variant: "primary",
+          title: "将仅本机资料移入当前云端账号统一管理",
         }));
-      if (v.paused) actions.append(button("继续上传", () => run("resume")));
-      else if (v.running || v.pending) actions.append(button("暂停上传", () => run("pause")));
+      }
+      if (v.paused) actions.append(button("继续同步", () => run("resume")));
+      else if (v.running || v.pending) actions.append(button("暂停同步", () => run("pause")));
       if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
     }
-    actions.append(button("配置 Cloudflare", () => run("configure"), {
+
+    const connection = v.connected ? el("div", { class: "wi-local-actions wi-sp-upload-actions" }) : actions;
+    connection.append(button("配置 Cloudflare", () => run("configure"), {
       variant: v.connected ? undefined : "primary", title: "打开连接设置",
     }));
-    if (v.connected) actions.append(button("断开连接", () => ask(disconnectSpec()), { variant: "danger" }));
+    if (v.connected) {
+      connection.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
+    }
 
-    if (!v.connected && !v.pending && !v.failed && !v.uploaded && !v.lastError && !v.warning) {
+    if (!v.connected && !v.failed && !v.lastError && !v.warning) {
       return el("section", { class: "wi-local-row wi-sp-section" },
         el("div", { class: "wi-sp-head" },
-          el("div", null, el("h3", null, "Cloudflare 上传"), ...lines),
+          el("div", null, el("h3", null, "Cloudflare 账号"), ...lines),
           actions));
     }
     actions.className = "wi-local-actions wi-sp-upload-actions";
     return el("section", { class: "wi-local-row wi-sp-section" },
-      el("h3", null, "Cloudflare 上传"),
+      el("h3", null, "Cloudflare 账号"),
       el("div", { class: "wi-sp-upload-meta" }, ...lines),
-      actions);
+      actions,
+      v.connected ? connection : null);
   }
 
   function confirmBox() {
@@ -388,8 +393,12 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     const v = view();
     meta.textContent = summaryText(v);
     if (!body) return;
-    body.replaceChildren(...[usageRow(v), uploadRow(v),
-      pendingConfirm ? confirmBox() : null, statusBox()].filter(Boolean));
+    body.replaceChildren(...[
+      usageRow(v),
+      accountRow(v),
+      pendingConfirm ? confirmBox() : null,
+      statusBox(),
+    ].filter(Boolean));
   }
 
   root.addEventListener("toggle", () => {

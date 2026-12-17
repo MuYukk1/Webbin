@@ -37,7 +37,7 @@ test("standalone install: no Worker, same library across sites, lazy startup and
   assert.equal(storage.tagName, "DETAILS");
   assert.equal(storage.parentElement.className, "wi-local-surface");
   assert.ok(!storage.open);
-  assert.match(storage.textContent, /存储与上传/);
+  assert.match(storage.textContent, /存储与同步/);
   assert.doesNotMatch(other.docEl.textContent, /配置 Cloudflare/);
   storage.open = true;
   storage.fire("toggle");

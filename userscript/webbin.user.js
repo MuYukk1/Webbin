@@ -243,7 +243,10 @@
           fail++;
           continue;
         }
+        const ts = Date.now();
         it.group_id = gid;
+        it.group_updated_at = ts;
+        it.updated_at = Math.max(it.updated_at || 0, ts);
         await KV.put("item:" + id, JSON.stringify(it));
         ok++;
       }
@@ -355,10 +358,21 @@
   }
 
   // userscript/src/core/uploads.js
+  var BATCH_SIZE = 8;
+  var SCAN_SIZE = 32;
+  var BATCH_GAP = 2e3;
+  var GRACE_MS = 9e4;
+  var GM_BODY_LRU_LIMIT = 20;
   var CONFIG = "sync:config";
-  var jobKey = (library, id) => "upload:" + library + ":" + id;
-  var receiptKey = (library, id) => "receipt:" + library + ":" + id;
+  var ACCT_PREFIX = "acct:";
+  var LEGACY_PREFIXES = ["upload:", "receipt:", "migration:", "upload-hold:"];
+  var VALID_ID = /^[a-f0-9]{32}$/;
   var asJson = JSON.stringify;
+  var acctMetaKey = (lib, id) => `${ACCT_PREFIX}${lib}:meta:${id}`;
+  var acctBodyKey = (lib, id) => `${ACCT_PREFIX}${lib}:body:${id}`;
+  var acctOpKey = (lib, id) => `${ACCT_PREFIX}${lib}:op:${id}`;
+  var acctGroupsKey = (lib) => `${ACCT_PREFIX}${lib}:groups`;
+  var acctHoldKey = (lib) => `${ACCT_PREFIX}${lib}:hold`;
   function destination(input) {
     const url = new URL(input.trim());
     const testHost = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
@@ -367,82 +381,471 @@
     }
     return url.origin;
   }
-  function createUploads(store, transport, { schedule = setTimeout, now = Date.now } = {}) {
+  async function listAllKeys(store, prefix) {
+    const out = [];
+    let cursor;
+    do {
+      const page = await store.list({ prefix, cursor, limit: 500 });
+      out.push(...page.keys.map((k) => k.name));
+      cursor = page.list_complete ? void 0 : page.cursor;
+    } while (cursor);
+    return out;
+  }
+  function summarizeLocal(item) {
+    const { id, url, title, site, type, created_at, group_id, status, archive } = item;
+    const kind = item.kind || (!item.content ? "link" : type === "web" ? "web" : "other");
+    return {
+      id,
+      url,
+      title,
+      site,
+      type,
+      created_at,
+      group_id: group_id || "default",
+      status: status || "pending",
+      archive: typeof archive === "string" ? archive : null,
+      kind,
+      bytes: jsonSize(item),
+      has_content: !!item.content,
+      has_summary: !!item.summary,
+      summary: item.summary ? String(item.summary).slice(0, 320) : "",
+      updated_at: item.updated_at || item.summarized_at || created_at || 0,
+      group_updated_at: item.group_updated_at || item.updated_at || created_at || 0,
+      summarized_at: item.summarized_at || 0
+    };
+  }
+  function createUploads(store, transport, { schedule = setTimeout, now = Date.now, gm = false } = {}) {
     const config = () => store.get(CONFIG, "json");
     let running = false, rerun = false, lastError = "", scheduledAt = Infinity;
+    let pulling = null;
     const read = (key) => store.get(key, "json");
     const save = (key, value) => store.put(key, asJson(value));
     async function call(cfg, path, body) {
-      const { status, data } = await transport(cfg.endpoint, cfg.token, path, body);
+      const { status, data, retryAfter } = await transport(cfg.endpoint, cfg.token, path, body);
       if (status < 200 || status >= 300 || !data || data.error) {
         const hint = {
           401: "口令无效，请重新连接",
-          403: "无权上传",
+          403: "无权同步",
           404: "请升级 Worker 后再连接",
           409: "资料库或条目冲突，请核对云端",
+          410: "云端条目已删除",
           413: "条目超过上传限制",
           429: "请求过多，请稍后再试"
         };
         const err = new Error(hint[status] || "Worker 请求失败（" + status + "）");
+        err.status = status;
+        err.data = data;
+        if (status === 429 || status === 503 && retryAfter) {
+          const raw = String(retryAfter || "").trim();
+          const ms = /^\d+$/.test(raw) ? Number(raw) * 1e3 : Date.parse(raw) - now();
+          err.retryMs = Number.isFinite(ms) && ms > 0 ? Math.max(1e3, ms) : 3e4;
+        }
         err.permanent = status > 0 && status < 500 && ![408, 429].includes(status);
         err.pause = [401, 403, 404].includes(status);
         throw err;
       }
       return data;
     }
+    async function ensureLocalGroup(groupName) {
+      if (!groupName || groupName === "默认") return "default";
+      const groups = await getGroups(store);
+      const existing = groups.find((g) => g.name === groupName);
+      if (existing) return existing.id;
+      if (groups.length >= 50) return "default";
+      const id = newId();
+      groups.push({ id, name: groupName });
+      await store.put("groups", asJson(groups));
+      return id;
+    }
+    async function rescueUnsyncedFromAccount(lib) {
+      const prefix = `${ACCT_PREFIX}${lib}:meta:`;
+      const metaKeys = await listAllKeys(store, prefix);
+      const acctGroups = await read(acctGroupsKey(lib)) || [];
+      let rescued = 0;
+      for (const key of metaKeys) {
+        const meta = await read(key);
+        if (!meta || meta.sync_state !== "pending_create") continue;
+        const body = await read(acctBodyKey(lib, meta.id));
+        if (!body) continue;
+        if (await store.get("item:" + meta.id) !== null) continue;
+        const groupName = meta.local_group_name || acctGroups.find((g) => g.id === body.group_id)?.name || "";
+        const localGid = await ensureLocalGroup(groupName);
+        const localItem = { ...body, group_id: localGid };
+        await store.batch([
+          ["meta:" + localItem.id, asJson(summarizeLocal(localItem))],
+          ["item:" + localItem.id, asJson(localItem)]
+        ]);
+        rescued++;
+      }
+      return rescued;
+    }
+    async function deleteKeys(keys) {
+      for (let i = 0; i < keys.length; i += 64) {
+        await store.batch(keys.slice(i, i + 64).map((k) => [k, null]));
+      }
+    }
+    async function cleanLegacyKeys() {
+      for (const prefix of LEGACY_PREFIXES) {
+        const keys = await listAllKeys(store, prefix);
+        if (keys.length) await deleteKeys(keys);
+      }
+    }
+    async function gcOrphanAccounts(activeLib) {
+      const allAcctKeys = await listAllKeys(store, ACCT_PREFIX);
+      const orphanLibs = /* @__PURE__ */ new Set();
+      for (const k of allAcctKeys) {
+        const rest = k.slice(ACCT_PREFIX.length);
+        const sep = rest.indexOf(":");
+        if (sep <= 0) continue;
+        const lib = rest.slice(0, sep);
+        if (lib !== activeLib) orphanLibs.add(lib);
+      }
+      let rescued = 0;
+      for (const lib of orphanLibs) {
+        rescued += await rescueUnsyncedFromAccount(lib);
+        const keys = allAcctKeys.filter((k) => k.startsWith(`${ACCT_PREFIX}${lib}:`));
+        await deleteKeys(keys);
+      }
+      await cleanLegacyKeys();
+      return { orphanLibs: orphanLibs.size, rescued };
+    }
+    async function wipeAllAccountCaches({ keepUnsynced = true } = {}) {
+      const allAcctKeys = await listAllKeys(store, ACCT_PREFIX);
+      const libs = /* @__PURE__ */ new Set();
+      for (const k of allAcctKeys) {
+        const rest = k.slice(ACCT_PREFIX.length);
+        const sep = rest.indexOf(":");
+        if (sep > 0) libs.add(rest.slice(0, sep));
+      }
+      let rescued = 0;
+      if (keepUnsynced) {
+        for (const lib of libs) rescued += await rescueUnsyncedFromAccount(lib);
+      }
+      if (allAcctKeys.length) await deleteKeys(allAcctKeys);
+      await cleanLegacyKeys();
+      return { rescued, cleared: allAcctKeys.length };
+    }
+    async function evictGmBodyLru(lib) {
+      if (!gm) return;
+      const bodyKeys = await listAllKeys(store, `${ACCT_PREFIX}${lib}:body:`);
+      if (bodyKeys.length <= GM_BODY_LRU_LIMIT) return;
+      const candidates = [];
+      for (const bKey of bodyKeys) {
+        const id = bKey.slice(`${ACCT_PREFIX}${lib}:body:`.length);
+        const meta = await read(acctMetaKey(lib, id));
+        if (!meta) {
+          await store.delete(bKey);
+          continue;
+        }
+        if (meta.sync_state !== "synced") continue;
+        candidates.push({ id, bKey, meta, at: meta.accessed_at || meta.synced_at || 0 });
+      }
+      if (candidates.length <= GM_BODY_LRU_LIMIT) return;
+      candidates.sort((a, b) => a.at - b.at);
+      const drop = candidates.slice(0, candidates.length - GM_BODY_LRU_LIMIT);
+      const entries = [];
+      for (const entry of drop) {
+        entries.push([entry.bKey, null]);
+        entries.push([acctMetaKey(lib, entry.id), asJson({ ...entry.meta, content_cached: false })]);
+      }
+      if (entries.length) await store.batch(entries);
+    }
+    async function pull() {
+      if (pulling) return pulling;
+      pulling = (async () => {
+        const cfg = await config();
+        if (!cfg) return { synced: false };
+        let data;
+        try {
+          data = await call(cfg, `/api/sync/snapshot?library_id=${cfg.library}`);
+        } catch (error) {
+          if (error.status === 404) return { synced: false, unsupported: true };
+          lastError = error.message;
+          if (error.pause) {
+            const cur = await config();
+            if (cur?.session === cfg.session) await save(CONFIG, { ...cur, paused: true });
+          }
+          throw error;
+        }
+        const active = await config();
+        if (!active || active.session !== cfg.session || data.library_id !== cfg.library) {
+          return { synced: false };
+        }
+        const cloudGroups = Array.isArray(data.groups) ? data.groups : [];
+        await save(acctGroupsKey(cfg.library), cloudGroups);
+        const cloudItems = Array.isArray(data.items) ? data.items : [];
+        const cloudMap = new Map(cloudItems.map((it) => [it.id, it]));
+        const tombMap = new Map((Array.isArray(data.deleted) ? data.deleted : []).map((d) => [d.id, Number(d.deleted_at) || 0]));
+        const metaPrefix = `${ACCT_PREFIX}${cfg.library}:meta:`;
+        const existingMetaKeys = await listAllKeys(store, metaPrefix);
+        const localMetas = /* @__PURE__ */ new Map();
+        await mapLimit(existingMetaKeys, 12, async (key) => {
+          const meta = await read(key);
+          if (meta && meta.id) localMetas.set(meta.id, meta);
+        });
+        const opPrefix = `${ACCT_PREFIX}${cfg.library}:op:`;
+        const existingOpKeys = await listAllKeys(store, opPrefix);
+        const ops = /* @__PURE__ */ new Map();
+        await mapLimit(existingOpKeys, 12, async (key) => {
+          const job = await read(key);
+          if (job) ops.set(key.slice(opPrefix.length), job);
+        });
+        const ts = now();
+        const writes = [];
+        for (const remote of cloudItems) {
+          if (!VALID_ID.test(remote.id)) continue;
+          const job = ops.get(remote.id);
+          if (job?.op === "delete") continue;
+          const prev = localMetas.get(remote.id);
+          if (!prev) {
+            const nextMeta = {
+              ...remote,
+              bytes: jsonSize(remote),
+              sync_state: "synced",
+              synced_at: ts,
+              content_cached: false,
+              accessed_at: 0
+            };
+            writes.push([acctMetaKey(cfg.library, remote.id), asJson(nextMeta)]);
+            continue;
+          }
+          if (prev.sync_state === "pending_create") {
+            continue;
+          }
+          const prevGroupAt = prev.group_updated_at || prev.updated_at || prev.created_at || 0;
+          const remGroupAt = remote.group_updated_at || remote.updated_at || remote.created_at || 0;
+          const useRemoteGroup = remGroupAt >= prevGroupAt;
+          const prevSumAt = prev.summarized_at || 0;
+          const remSumAt = remote.summarized_at || 0;
+          const useRemoteSummary = remote.has_summary && (!prev.has_summary || remSumAt >= prevSumAt);
+          const prevUpd = prev.updated_at || prev.created_at || 0;
+          const remUpd = remote.updated_at || remote.created_at || 0;
+          const useRemoteMeta = remUpd >= prevUpd;
+          const merged = {
+            ...prev,
+            url: remote.url || prev.url,
+            site: remote.site || prev.site,
+            type: remote.type || prev.type,
+            ...remote.kind !== void 0 ? { kind: remote.kind } : {},
+            title: useRemoteMeta ? remote.title : prev.title,
+            status: useRemoteMeta ? remote.status : prev.status,
+            archive: useRemoteMeta ? remote.archive : prev.archive,
+            group_id: useRemoteGroup ? remote.group_id : prev.group_id,
+            group_updated_at: Math.max(prevGroupAt, remGroupAt),
+            has_content: remote.has_content || prev.has_content,
+            has_summary: useRemoteSummary ? true : prev.has_summary,
+            summary: useRemoteSummary ? remote.summary || prev.summary : prev.summary,
+            summarized_at: useRemoteSummary ? remSumAt : prevSumAt,
+            updated_at: Math.max(prevUpd, remUpd),
+            sync_state: prev.sync_state === "pending_patch" ? "pending_patch" : "synced",
+            synced_at: ts
+          };
+          writes.push([acctMetaKey(cfg.library, remote.id), asJson(merged)]);
+          if (prev.content_cached) {
+            const cachedBody = await read(acctBodyKey(cfg.library, remote.id));
+            if (cachedBody) {
+              writes.push([acctBodyKey(cfg.library, remote.id), asJson({
+                ...cachedBody,
+                title: merged.title,
+                group_id: merged.group_id,
+                group_updated_at: merged.group_updated_at,
+                status: merged.status,
+                archive: merged.archive,
+                updated_at: merged.updated_at,
+                ...useRemoteSummary && remote.summary && !cachedBody.summary ? { summary: remote.summary, summarized_at: merged.summarized_at } : {}
+              })]);
+            }
+          }
+        }
+        for (const [id, prev] of localMetas.entries()) {
+          if (tombMap.has(id)) {
+            const delAt = tombMap.get(id);
+            if (prev.sync_state === "pending_create" && (prev.created_at || 0) > delAt) continue;
+            if (prev.sync_state === "pending_patch") {
+              const body = await read(acctBodyKey(cfg.library, id));
+              if (body && await store.get("item:" + id) === null) {
+                const gName = cloudGroups.find((g) => g.id === body.group_id)?.name || "";
+                const localGid = await ensureLocalGroup(gName);
+                const rescued = { ...body, group_id: localGid };
+                writes.push(["meta:" + id, asJson(summarizeLocal(rescued))], ["item:" + id, asJson(rescued)]);
+              }
+            }
+            writes.push([acctMetaKey(cfg.library, id), null], [acctBodyKey(cfg.library, id), null], [acctOpKey(cfg.library, id), null]);
+            continue;
+          }
+          if (!cloudMap.has(id) && prev.sync_state === "synced" && ts - (prev.synced_at || 0) > GRACE_MS) {
+            writes.push([acctMetaKey(cfg.library, id), null], [acctBodyKey(cfg.library, id), null]);
+          }
+        }
+        if (writes.length) {
+          for (let i = 0; i < writes.length; i += 64) {
+            await store.batch(writes.slice(i, i + 64));
+          }
+        }
+        const latest = await config();
+        if (latest?.session === cfg.session) {
+          await save(CONFIG, { ...latest, last_sync_at: ts });
+        }
+        lastError = "";
+        return { synced: true, items: cloudItems.length, deleted: tombMap.size };
+      })().finally(() => {
+        pulling = null;
+      });
+      return pulling;
+    }
     async function connect({ endpoint, token }) {
       if (typeof token !== "string" || !token.trim()) throw new Error("请输入 Worker 口令");
-      const next = { endpoint: destination(endpoint), token: token.trim(), auto: false, paused: false, session: newId() };
+      const next = {
+        endpoint: destination(endpoint),
+        token: token.trim(),
+        paused: false,
+        session: newId(),
+        last_sync_at: 0
+      };
       const info = await call(next, "/api/sync/info");
-      if (info.version !== 1 || !/^[a-f0-9]{32}$/.test(info.library_id)) throw new Error("请先升级 Worker 以支持本地上传。");
-      next.library = info.library_id;
-      const previous = await config();
-      if (previous?.library === next.library && previous.endpoint === next.endpoint) {
-        next.auto = previous.auto;
-        next.paused = previous.paused;
+      if (info.version !== 1 || !VALID_ID.test(info.library_id)) {
+        throw new Error("请先升级 Worker 以支持账号同步。");
       }
+      next.library = info.library_id;
       await save(CONFIG, next);
       lastError = "";
+      await gcOrphanAccounts(next.library);
+      try {
+        await pull();
+      } catch {
+      }
+      kick();
     }
-    function pending(cfg, id) {
-      return [jobKey(cfg.library, id), asJson({ state: "pending", attempts: 0, at: 0 })];
+    async function fetchBodyOnDemand(cfg, id) {
+      const data = await call(cfg, "/api/item/" + id);
+      const active = await config();
+      if (!active || active.session !== cfg.session) return data;
+      const prev = await read(acctMetaKey(cfg.library, id));
+      const ts = now();
+      const entries = [[acctBodyKey(cfg.library, id), asJson(data)]];
+      if (prev) {
+        entries.push([acctMetaKey(cfg.library, id), asJson({
+          ...prev,
+          bytes: jsonSize(data),
+          has_content: !!data.content,
+          has_summary: !!data.summary,
+          summary: data.summary ? String(data.summary).slice(0, 320) : prev.summary,
+          summarized_at: data.summarized_at || prev.summarized_at || 0,
+          content_cached: true,
+          accessed_at: ts
+        })]);
+      }
+      await store.batch(entries);
+      await evictGmBodyLru(cfg.library);
+      return data;
     }
-    async function state(rows) {
+    async function listAccountMetas(lib) {
+      const prefix = `${ACCT_PREFIX}${lib}:meta:`;
+      const keys = await listAllKeys(store, prefix);
+      const rows = await mapLimit(keys, 12, (k) => read(k));
+      return rows.filter(Boolean);
+    }
+    async function state(localRows) {
       const cfg = await config();
+      const localIds = localRows.map((r) => r.id);
+      const localBytes = localRows.reduce((sum, r) => sum + (r.bytes || 0), 0);
       const result = {
         connected: !!cfg,
         endpoint: cfg?.endpoint || "",
-        auto: !!cfg?.auto,
+        library: cfg?.library || "",
         paused: !!cfg?.paused,
         running,
-        pending: 0,
-        pendingBytes: 0,
-        failed: 0,
-        uploaded: 0,
+        session: cfg?.session || "",
+        lastSyncAt: cfg?.last_sync_at || 0,
         lastError,
-        session: cfg?.session,
-        historyIds: [],
-        historyBytes: 0
+        localCount: localRows.length,
+        localBytes,
+        localIds,
+        accountCount: 0,
+        accountCachedCount: 0,
+        accountBytes: 0,
+        pending: 0,
+        pendingCreate: 0,
+        pendingPatch: 0,
+        pendingDelete: 0,
+        pendingBytes: 0,
+        unsyncedCount: 0,
+        failed: 0,
+        failures: [],
+        pendingIds: [],
+        waitMs: 0,
+        batchSize: BATCH_SIZE
       };
-      if (cfg) {
-        await mapLimit(rows, 12, async (row) => {
-          if (await read(receiptKey(cfg.library, row.id))) {
-            result.uploaded++;
-            return;
-          }
-          const job = await read(jobKey(cfg.library, row.id));
-          if (!job) {
-            result.historyIds.push(row.id);
-            result.historyBytes += row.bytes;
-            return;
-          }
-          result.pending++;
-          result.pendingBytes += row.bytes;
-          if (job.state === "failed") result.failed++;
-          if (job.error && !result.lastError) result.lastError = job.error;
-        });
+      if (!cfg) return result;
+      result.waitMs = Math.max(0, (await read(acctHoldKey(cfg.library)))?.until - now()) || 0;
+      const acctMetas = await listAccountMetas(cfg.library);
+      const metaById = new Map(acctMetas.map((m) => [m.id, m]));
+      result.accountCount = acctMetas.length;
+      for (const m of acctMetas) {
+        if (m.content_cached) {
+          result.accountCachedCount++;
+          result.accountBytes += m.bytes || 0;
+        } else {
+          result.accountBytes += jsonSize(m);
+        }
+        if (m.sync_state === "pending_create") result.unsyncedCount++;
       }
+      const opPrefix = `${ACCT_PREFIX}${cfg.library}:op:`;
+      const opKeys = await listAllKeys(store, opPrefix);
+      await mapLimit(opKeys, 12, async (key) => {
+        const job = await read(key);
+        if (!job) return;
+        const id = key.slice(opPrefix.length);
+        const meta = metaById.get(id);
+        result.pending++;
+        result.pendingIds.push(id);
+        if (job.op === "create") {
+          result.pendingCreate++;
+          result.pendingBytes += meta?.bytes || 0;
+        } else if (job.op === "patch") {
+          result.pendingPatch++;
+        } else if (job.op === "delete") {
+          result.pendingDelete++;
+        }
+        if (job.state === "failed") {
+          result.failed++;
+          if (result.failures.length < 5) {
+            result.failures.push({ title: meta?.title || id.slice(0, 8), reason: job.error || "同步失败" });
+          }
+        }
+        if (job.error && !result.lastError) result.lastError = job.error;
+      });
       return result;
+    }
+    async function moveLocalToAccount(cfg, ids) {
+      const localGroups = await getGroups(store);
+      const groupNameById = new Map(localGroups.map((g) => [g.id, g.name]));
+      const targetIds = Array.isArray(ids) && ids.length ? [...new Set(ids.filter((id) => typeof id === "string" && VALID_ID.test(id)))] : (await listAllKeys(store, "item:")).map((k) => k.slice(5));
+      let moved = 0;
+      const ts = now();
+      for (const id of targetIds) {
+        const item = await read("item:" + id);
+        if (!item) continue;
+        const gName = groupNameById.get(item.group_id) || "";
+        const acctMeta = {
+          ...summarizeLocal(item),
+          local_group_name: gName,
+          sync_state: "pending_create",
+          synced_at: 0,
+          content_cached: true,
+          accessed_at: ts
+        };
+        await store.batch([
+          [acctMetaKey(cfg.library, id), asJson(acctMeta)],
+          [acctBodyKey(cfg.library, id), asJson(item)],
+          [acctOpKey(cfg.library, id), asJson({ op: "create", state: "pending", attempts: 0, at: 0 })],
+          ["item:" + id, null],
+          ["meta:" + id, null]
+        ]);
+        moved++;
+      }
+      if (moved && !cfg.paused) kick();
+      return { moved };
     }
     async function control(name, payload = {}) {
       if (name === "configure") return connect(payload);
@@ -450,29 +853,44 @@
       if (!cfg) throw new Error("请先连接 Worker");
       if (payload?.session && payload.session !== cfg.session) throw new Error("已更换连接，请刷新后确认。");
       if (name === "disconnect") {
+        const res = await wipeAllAccountCaches({ keepUnsynced: payload.keepUnsynced !== false });
         await store.delete(CONFIG);
         lastError = "";
+        return res;
+      }
+      if (name === "sync") {
+        if (!cfg.paused) kick();
+        return pull();
+      }
+      if (name === "moveToAccount") {
+        return moveLocalToAccount(cfg, payload?.ids);
+      }
+      if (name === "pause" || name === "resume") {
+        cfg.paused = name === "pause";
+        await save(CONFIG, cfg);
+        if (!cfg.paused) kick();
         return;
       }
-      if (name === "auto" || name === "pause" || name === "resume") {
-        if (name === "auto") cfg.auto = !!payload.enabled;
-        else cfg.paused = name === "pause";
-        await save(CONFIG, cfg);
-      } else if (name === "uploadAll" || name === "retry") {
-        const selected = name === "uploadAll" && Array.isArray(payload?.ids) ? new Set(payload.ids) : null;
-        const ids = await listItems(store);
-        for (const id of ids) {
-          if (selected && !selected.has(id)) continue;
-          if (await read(receiptKey(cfg.library, id))) continue;
-          const job = await read(jobKey(cfg.library, id));
-          if (!job && name === "uploadAll" || job?.state === "failed" && name === "retry") {
-            await store.put(...pending(cfg, id));
+      if (name === "retry") {
+        const opPrefix = `${ACCT_PREFIX}${cfg.library}:op:`;
+        const opKeys = await listAllKeys(store, opPrefix);
+        for (const key of opKeys) {
+          const job = await read(key);
+          if (job?.state === "failed") {
+            await save(key, { ...job, state: "pending", attempts: 0, at: 0, error: "" });
           }
         }
         lastError = "";
-      } else throw new Error("未知上传操作");
-      if (!cfg.paused) kick();
+        if (cfg.paused) {
+          cfg.paused = false;
+          await save(CONFIG, cfg);
+        }
+        kick();
+        return;
+      }
+      throw new Error("未知同步操作");
     }
+    let scan;
     async function drain() {
       if (running) {
         rerun = true;
@@ -483,60 +901,189 @@
       try {
         const cfg = await config();
         if (!cfg || cfg.paused) return;
-        const prefix = "upload:" + cfg.library + ":";
-        let cursor;
-        do {
-          const page = await store.list({ prefix, cursor });
-          for (const { name: key } of page.keys) {
-            const job = await read(key);
-            if (!job || job.state !== "pending") continue;
-            if (job.at > now()) {
-              nextAt = Math.min(nextAt, job.at);
-              continue;
-            }
-            const id = key.slice(prefix.length);
-            const item = await read("item:" + id);
-            if (!item) {
+        const prefix = `${ACCT_PREFIX}${cfg.library}:op:`;
+        const held = (await read(acctHoldKey(cfg.library)))?.until;
+        if (held > now()) {
+          nextAt = held;
+          return;
+        }
+        const cursor = scan?.session === cfg.session ? scan.cursor : void 0;
+        if (cursor) nextAt = scan.retryAt;
+        scan = null;
+        let sent = 0;
+        const page = await store.list({ prefix, cursor, limit: SCAN_SIZE });
+        const acctGroups = await read(acctGroupsKey(cfg.library)) || [];
+        for (const { name: key } of page.keys) {
+          const job = await read(key);
+          if (!job || job.state !== "pending") continue;
+          if (job.at > now()) {
+            nextAt = Math.min(nextAt, job.at);
+            continue;
+          }
+          const id = key.slice(prefix.length);
+          const active = await config();
+          if (cfg.session !== active?.session || active.paused) return;
+          const otherHold = (await read(acctHoldKey(cfg.library)))?.until;
+          if (otherHold > now()) {
+            nextAt = otherHold;
+            return;
+          }
+          sent++;
+          try {
+            if (job.op === "delete") {
+              const data = await call(cfg, "/api/sync/delete", {
+                library_id: cfg.library,
+                id,
+                deleted_at: job.deleted_at || now()
+              });
+              if (!data.ok || data.library_id !== cfg.library || data.id !== id) {
+                throw new Error("云端尚未确认删除");
+              }
               await store.delete(key);
-              continue;
-            }
-            const group = (await getGroups(store)).find((g) => g.id === item.group_id);
-            const active = await config();
-            if (cfg.session !== active?.session || active.paused) return;
-            try {
-              const { id: id2, url, title, site, type, content, created_at, kind, summary, summarized_at } = item;
+              lastError = "";
+            } else if (job.op === "create") {
+              const meta = await read(acctMetaKey(cfg.library, id));
+              const item = await read(acctBodyKey(cfg.library, id));
+              if (!meta || !item) {
+                await store.delete(key);
+                continue;
+              }
+              const groupName = meta.local_group_name || acctGroups.find((g) => g.id === item.group_id)?.name || "";
+              const { url, title, site, type, content, created_at, kind, summary, summarized_at } = item;
               const data = await call(cfg, "/api/sync/items", {
                 library_id: cfg.library,
-                group_name: group?.name || "",
-                item: { id: id2, url, title, site, type, content, created_at, kind, summary, summarized_at, group_id: group?.id || "default" }
+                group_name: groupName,
+                item: {
+                  id,
+                  url,
+                  title,
+                  site,
+                  type,
+                  content,
+                  created_at,
+                  kind,
+                  summary,
+                  summarized_at,
+                  group_id: groupName ? item.group_id || "default" : "default"
+                }
               });
-              if (!data.ok || data.library_id !== cfg.library || data.id !== item.id) {
+              if (!data.ok || data.library_id !== cfg.library || data.id !== id) {
                 throw new Error("云端尚未确认该条目");
               }
-              if (await read(key)) await store.batch([
-                [receiptKey(cfg.library, id2), asJson({ at: now() })],
+              const still = await config();
+              if (still?.session !== cfg.session) return;
+              const syncedAt = now();
+              const nextMeta = {
+                ...meta,
+                group_id: data.group_id || meta.group_id || "default",
+                sync_state: "synced",
+                synced_at: syncedAt
+              };
+              delete nextMeta.local_group_name;
+              const nextBody = { ...item, group_id: nextMeta.group_id };
+              await store.batch([
+                [acctMetaKey(cfg.library, id), asJson(nextMeta)],
+                [acctBodyKey(cfg.library, id), asJson(nextBody)],
+                [key, null]
+              ]);
+              await evictGmBodyLru(cfg.library);
+              lastError = "";
+            } else if (job.op === "patch") {
+              const meta = await read(acctMetaKey(cfg.library, id));
+              if (!meta) {
+                await store.delete(key);
+                continue;
+              }
+              const body = await read(acctBodyKey(cfg.library, id));
+              const groupName = acctGroups.find((g) => g.id === meta.group_id)?.name || "";
+              const patchPayload = {
+                library_id: cfg.library,
+                id,
+                title: meta.title,
+                group_id: meta.group_id || "default",
+                group_name: groupName,
+                group_updated_at: meta.group_updated_at || meta.updated_at || now(),
+                updated_at: meta.updated_at || now(),
+                status: meta.status,
+                archive: meta.archive
+              };
+              if (body?.summary || meta.summary) {
+                patchPayload.summary = body?.summary || meta.summary;
+                patchPayload.summarized_at = body?.summarized_at || meta.summarized_at || now();
+              }
+              const data = await call(cfg, "/api/sync/patch", patchPayload);
+              if (!data.ok || data.library_id !== cfg.library || data.id !== id) {
+                throw new Error("云端尚未确认更新");
+              }
+              const still = await config();
+              if (still?.session !== cfg.session) return;
+              const syncedAt = now();
+              await store.batch([
+                [acctMetaKey(cfg.library, id), asJson({
+                  ...meta,
+                  ...data.item || {},
+                  bytes: meta.bytes,
+                  content_cached: meta.content_cached,
+                  accessed_at: meta.accessed_at,
+                  sync_state: "synced",
+                  synced_at: syncedAt
+                })],
                 [key, null]
               ]);
               lastError = "";
-            } catch (error) {
-              if (!await read(key)) continue;
-              job.attempts++;
-              job.error = lastError = error.message;
-              if (error.permanent || job.attempts >= 4) job.state = "failed";
-              else {
-                job.at = now() + 1e3 * 2 ** job.attempts;
-                nextAt = Math.min(nextAt, job.at);
+            } else {
+              await store.delete(key);
+            }
+          } catch (error) {
+            if (job.op === "patch" && error.status === 410) {
+              const body = await read(acctBodyKey(cfg.library, id));
+              if (body && await store.get("item:" + id) === null) {
+                const gName = acctGroups.find((g) => g.id === body.group_id)?.name || "";
+                const localGid = await ensureLocalGroup(gName);
+                const rescued = { ...body, group_id: localGid };
+                await store.batch([
+                  ["meta:" + id, asJson(summarizeLocal(rescued))],
+                  ["item:" + id, asJson(rescued)]
+                ]);
               }
-              await save(key, job);
-              if (error.pause) {
-                const current = await config();
-                if (current?.session === cfg.session) await save(CONFIG, { ...current, paused: true });
-                return;
-              }
+              await store.batch([
+                [acctMetaKey(cfg.library, id), null],
+                [acctBodyKey(cfg.library, id), null],
+                [key, null]
+              ]);
+              continue;
+            }
+            if (!await read(key)) continue;
+            job.attempts++;
+            job.error = lastError = error.message;
+            if (error.permanent || job.attempts >= 4) job.state = "failed";
+            else {
+              job.at = now() + Math.max(1e3 * 2 ** job.attempts, error.retryMs || 0);
+              nextAt = Math.min(nextAt, job.at);
+            }
+            await save(key, job);
+            if (error.retryMs) {
+              const until = now() + Math.max(error.retryMs, 1e3 * 2 ** job.attempts);
+              await save(acctHoldKey(cfg.library), { until });
+              nextAt = until;
+              return;
+            }
+            if (error.pause) {
+              const current = await config();
+              if (current?.session === cfg.session) await save(CONFIG, { ...current, paused: true });
+              return;
             }
           }
-          cursor = page.list_complete ? void 0 : page.cursor;
-        } while (cursor);
+          if (sent >= BATCH_SIZE) {
+            nextAt = now() + BATCH_GAP;
+            await save(acctHoldKey(cfg.library), { until: nextAt });
+            return;
+          }
+        }
+        if (!page.list_complete && page.cursor) {
+          scan = { session: cfg.session, cursor: page.cursor, retryAt: nextAt };
+          nextAt = Math.min(nextAt, now() + 100);
+        }
       } finally {
         running = false;
         if (rerun) {
@@ -546,10 +1093,12 @@
       }
     }
     function kick(delay = 0) {
+      if (!delay) scan = null;
       if (running && !delay) {
         rerun = true;
         return;
       }
+      delay = Math.min(delay, 2147483647);
       const due = now() + delay;
       if (scheduledAt <= due) return;
       scheduledAt = due;
@@ -561,10 +1110,20 @@
         });
       }, delay);
     }
-    function deleteEntries(cfg, id) {
-      return [[jobKey(cfg.library, id), null], [receiptKey(cfg.library, id), null]];
-    }
-    return { config, pending, state, control, drain, kick, deleteEntries };
+    return {
+      config,
+      call,
+      pull,
+      fetchBodyOnDemand,
+      listAccountMetas,
+      evictGmBodyLru,
+      state,
+      control,
+      drain,
+      kick,
+      gcOrphanAccounts,
+      wipeAllAccountCaches
+    };
   }
 
   // userscript/src/core/library.js
@@ -578,18 +1137,23 @@
       site,
       type,
       created_at,
-      group_id,
-      status,
-      archive,
+      group_id: group_id || "default",
+      status: status || "pending",
+      archive: typeof archive === "string" ? archive : null,
       kind,
       bytes: jsonSize(item),
       has_content: !!item.content,
-      has_summary: !!item.summary
+      has_summary: !!item.summary,
+      summary: item.summary ? String(item.summary).slice(0, 320) : "",
+      updated_at: item.updated_at || item.summarized_at || created_at || 0,
+      group_updated_at: item.group_updated_at || item.updated_at || created_at || 0,
+      summarized_at: item.summarized_at || 0
     };
   }
   function createLibrary(store, transport, options = {}) {
     const uploads = createUploads(store, transport, options);
-    async function metadata(id, recount = false) {
+    const now = options.now || Date.now;
+    async function localMetadata(id, recount = false) {
       const key = "meta:" + id;
       const cached = !recount && await store.get(key, "json");
       if (cached) return cached;
@@ -599,70 +1163,441 @@
       await store.put(key, JSON.stringify(row));
       return row;
     }
-    async function index(recount) {
-      const rows = await mapLimit(await listItems(store), 12, (id) => metadata(id, recount));
+    async function localIndex(recount = false) {
+      const rows = await mapLimit(await listItems(store), 12, (id) => localMetadata(id, recount));
       return rows.filter(Boolean);
     }
-    async function persist(item, isNew) {
-      const cfg = isNew && await uploads.config();
-      const entries = [["meta:" + item.id, JSON.stringify(describe(item))]];
-      if (cfg?.auto) entries.push(uploads.pending(cfg, item.id));
-      entries.push(["item:" + item.id, JSON.stringify(item)]);
+    async function mergedGroups(cfg) {
+      const localGroups = await getGroups(store);
+      if (!cfg) {
+        return {
+          groups: localGroups,
+          localGroups,
+          cloudGroups: [],
+          localToUnified: new Map(localGroups.map((g) => [g.id, g.id]))
+        };
+      }
+      const cloudGroups = await store.get(acctGroupsKey(cfg.library), "json") || [];
+      const byName = new Map(cloudGroups.map((g) => [g.name, g.id]));
+      const localToUnified = /* @__PURE__ */ new Map();
+      const extraLocal = [];
+      for (const lg of localGroups) {
+        if (byName.has(lg.name)) {
+          localToUnified.set(lg.id, byName.get(lg.name));
+        } else {
+          localToUnified.set(lg.id, lg.id);
+          extraLocal.push(lg);
+        }
+      }
+      return {
+        groups: [...cloudGroups, ...extraLocal],
+        localGroups,
+        cloudGroups,
+        localToUnified
+      };
+    }
+    async function persistLocal(item) {
+      await store.batch([
+        ["meta:" + item.id, JSON.stringify(describe(item))],
+        ["item:" + item.id, JSON.stringify(item)]
+      ]);
+    }
+    async function persistAccountNew(cfg, item) {
+      const ts = now();
+      const meta = {
+        ...describe(item),
+        sync_state: "pending_create",
+        synced_at: 0,
+        content_cached: true,
+        accessed_at: ts
+      };
+      await store.batch([
+        [acctMetaKey(cfg.library, item.id), JSON.stringify(meta)],
+        [acctBodyKey(cfg.library, item.id), JSON.stringify(item)],
+        [acctOpKey(cfg.library, item.id), JSON.stringify({ op: "create", state: "pending", attempts: 0, at: 0 })]
+      ]);
+      if (!cfg.paused) uploads.kick();
+    }
+    async function readItemUnified(id) {
+      const localItem = await store.get("item:" + id, "json");
+      if (localItem) return { ...localItem, origin: "local", sync_state: "local" };
+      const cfg = await uploads.config();
+      if (!cfg) return null;
+      const meta = await store.get(acctMetaKey(cfg.library, id), "json");
+      if (!meta) return null;
+      const cached = await store.get(acctBodyKey(cfg.library, id), "json");
+      if (cached) {
+        await store.put(acctMetaKey(cfg.library, id), JSON.stringify({ ...meta, accessed_at: now(), content_cached: true }));
+        return {
+          ...cached,
+          title: meta.title || cached.title,
+          group_id: meta.group_id || cached.group_id || "default",
+          status: meta.status || cached.status || "pending",
+          archive: meta.archive ?? cached.archive ?? null,
+          origin: "account",
+          sync_state: meta.sync_state || "synced"
+        };
+      }
+      const fetched = await uploads.fetchBodyOnDemand(cfg, id);
+      return { ...fetched, origin: "account", sync_state: meta.sync_state || "synced" };
+    }
+    async function updateItemUnified(item) {
+      const localExists = await store.get("item:" + item.id);
+      if (localExists !== null) {
+        await persistLocal(item);
+        return;
+      }
+      const cfg = await uploads.config();
+      if (!cfg) {
+        await persistLocal(item);
+        return;
+      }
+      const prev = await store.get(acctMetaKey(cfg.library, item.id), "json");
+      if (!prev) {
+        await persistAccountNew(cfg, item);
+        return;
+      }
+      const ts = now();
+      const isPendingCreate = prev.sync_state === "pending_create";
+      const nextMeta = {
+        ...prev,
+        ...describe(item),
+        updated_at: Math.max(prev.updated_at || 0, item.updated_at || ts),
+        group_updated_at: Math.max(prev.group_updated_at || 0, item.group_updated_at || 0),
+        summarized_at: Math.max(prev.summarized_at || 0, item.summarized_at || 0),
+        sync_state: isPendingCreate ? "pending_create" : "pending_patch",
+        content_cached: true,
+        accessed_at: ts
+      };
+      const entries = [
+        [acctMetaKey(cfg.library, item.id), JSON.stringify(nextMeta)],
+        [acctBodyKey(cfg.library, item.id), JSON.stringify(item)]
+      ];
+      if (!isPendingCreate) {
+        entries.push([acctOpKey(cfg.library, item.id), JSON.stringify({ op: "patch", state: "pending", attempts: 0, at: 0 })]);
+      }
       await store.batch(entries);
-      if (cfg?.auto && !cfg.paused) uploads.kick();
+      if (!cfg.paused) uploads.kick();
+    }
+    async function deleteItemUnified(id) {
+      const localExists = await store.get("item:" + id);
+      if (localExists !== null) {
+        await store.batch([["item:" + id, null], ["meta:" + id, null]]);
+        return true;
+      }
+      const cfg = await uploads.config();
+      if (!cfg) return false;
+      const meta = await store.get(acctMetaKey(cfg.library, id), "json");
+      if (!meta) return false;
+      if (meta.sync_state === "pending_create") {
+        await store.batch([
+          [acctMetaKey(cfg.library, id), null],
+          [acctBodyKey(cfg.library, id), null],
+          [acctOpKey(cfg.library, id), null]
+        ]);
+        return true;
+      }
+      await store.batch([
+        [acctMetaKey(cfg.library, id), null],
+        [acctBodyKey(cfg.library, id), null],
+        [acctOpKey(cfg.library, id), JSON.stringify({ op: "delete", state: "pending", attempts: 0, at: 0, deleted_at: now() })]
+      ]);
+      if (!cfg.paused) uploads.kick();
+      return true;
     }
     const kv = {
       ...store,
-      metadata,
-      insertItem: (item) => persist(item, true),
-      put(key, value) {
-        return key.startsWith("item:") ? persist(JSON.parse(value), false) : store.put(key, value);
+      metadata: localMetadata,
+      async get(key, type) {
+        if (key.startsWith("item:")) {
+          const it = await readItemUnified(key.slice(5));
+          if (!it) return null;
+          return type === "json" ? it : JSON.stringify(it);
+        }
+        return store.get(key, type);
+      },
+      async put(key, value) {
+        if (key.startsWith("item:")) return updateItemUnified(JSON.parse(value));
+        return store.put(key, value);
       },
       async delete(key) {
-        if (!key.startsWith("item:")) return store.delete(key);
-        const id = key.slice(5);
-        const entries = [[key, null], ["meta:" + id, null]];
-        const cfg = await uploads.config();
-        if (cfg) entries.push(...uploads.deleteEntries(cfg, id));
-        await store.batch(entries);
+        if (key.startsWith("item:")) {
+          await deleteItemUnified(key.slice(5));
+          return;
+        }
+        return store.delete(key);
       }
     };
     async function info(recount = false) {
-      const rows = await index(recount);
-      const result = { count: rows.length, bytes: 0, byKind: {}, ...await uploads.state(rows) };
+      const rows = await localIndex(recount);
+      const syncState = await uploads.state(rows);
+      const byKind = {};
+      let totalBytes = 0;
       for (const row of rows) {
-        const data = result.byKind[row.kind] ??= { count: 0, bytes: 0 };
+        const k = row.kind || "other";
+        const data = byKind[k] ??= { count: 0, bytes: 0 };
         data.count++;
         data.bytes += row.bytes;
-        result.bytes += row.bytes + jsonSize(row);
+        totalBytes += row.bytes + jsonSize(row);
       }
-      result.bytes += jsonSize(await getGroups(store));
+      totalBytes += jsonSize(await getGroups(store));
+      const cfg = await uploads.config();
+      if (cfg) {
+        const acctMetas = await uploads.listAccountMetas(cfg.library);
+        for (const m of acctMetas) {
+          const k = kinds.includes(m.kind) ? m.kind : !m.has_content ? "link" : m.type === "web" ? "web" : "other";
+          const data = byKind[k] ??= { count: 0, bytes: 0 };
+          data.count++;
+          const sz = m.content_cached ? m.bytes || 0 : jsonSize(m);
+          data.bytes += sz;
+          totalBytes += sz;
+        }
+      }
+      const result = {
+        ...syncState,
+        count: rows.length + syncState.accountCount,
+        bytes: totalBytes,
+        byKind
+      };
       if (options.gm && result.bytes >= 5e6) {
-        result.warning = "油猴资料较多，可能影响页面加载。建议定期导出备份或配置云端上传。";
+        result.warning = "油猴本地存储较多，可能影响页面加载。建议导出备份或连接云端账号。";
       }
       return result;
     }
     async function backupPlan() {
-      const rows = await index();
+      const rows = await localIndex();
       const groups = await getGroups(store);
       return backupVolumes(rows, groups);
     }
     async function backup({ ids, part, parts } = {}) {
       const groups = await getGroups(store);
       const selected = ids ?? await listItems(store);
-      if (!Array.isArray(selected) || selected.some((id) => !/^[0-9a-f]{32}$/i.test(id))) throw new Error("无效备份范围");
+      if (!Array.isArray(selected) || selected.some((id) => !/^[0-9a-f]{32}$/i.test(id))) {
+        throw new Error("无效备份范围");
+      }
       const items = await mapLimit(selected, 8, (id) => store.get("item:" + id, "json"));
       if (items.some((it) => !it)) throw new Error("备份期间资料已变动，请重试。");
       const data = { format: "webbin-local", version: 1, items, groups, ...parts > 1 ? { part, parts } : {} };
       if (jsonSize(data) > MAX_BYTES) throw new Error("单卷超过 40 MiB，请先单独导出超大资料。");
       return data;
     }
-    async function api(method, path, body) {
+    async function api(method, path, body = {}) {
       const url = new URL(path, "https://webbin.local");
-      if (url.pathname === "/api/settings" && method === "GET") return {};
-      const result = await collection(kv, method, url.pathname, body, url.searchParams);
-      if (result === void 0) throw new Error("本地脚本未配置 AI 服务，请使用扩展的 AI 设置或原云端模式。");
-      return result;
+      const p = url.pathname;
+      const params = url.searchParams;
+      if (p === "/api/settings" && method === "GET") return {};
+      const cfg = await uploads.config();
+      if (p === "/api/save" && method === "POST") {
+        const kindRes = parseKind(body.kind);
+        if (!kindRes.ok) throw new LibraryError(kindRes.error);
+        const urlStr = String(body.url || "").trim();
+        if (!/^https?:\/\//.test(urlStr)) throw new LibraryError("url 不合法");
+        const { groups } = await mergedGroups(cfg);
+        let gid = "default";
+        if (body.group_id && body.group_id !== "default" && groups.some((g) => g.id === body.group_id)) {
+          gid = body.group_id;
+        }
+        const ts = now();
+        const item = {
+          id: newId(),
+          ...kindRes.value ? { kind: kindRes.value } : {},
+          url: urlStr,
+          title: String(body.title || urlStr).slice(0, 500),
+          site: String(body.site || new URL(urlStr).hostname),
+          type: body.type === "bilibili" ? "bilibili" : "web",
+          content: String(body.content || ""),
+          group_id: gid,
+          created_at: ts,
+          updated_at: ts,
+          group_updated_at: ts,
+          summary: "",
+          summarized_at: 0,
+          status: "pending",
+          archive: null
+        };
+        if (cfg) {
+          await persistAccountNew(cfg, item);
+          return { ...item, origin: "account", sync_state: "pending_create" };
+        }
+        await persistLocal(item);
+        return { ...item, origin: "local", sync_state: "local" };
+      }
+      if (p === "/api/items" && method === "GET") {
+        if (cfg && params.get("sync") === "1") {
+          try {
+            await uploads.pull();
+          } catch {
+          }
+        }
+        const full = params.get("full") === "1";
+        const { groups, localToUnified } = await mergedGroups(cfg);
+        const validGroupIds = new Set(groups.map((g) => g.id));
+        const normGroup = (gid, isLocal) => {
+          const mapped = isLocal ? localToUnified.get(gid) || gid : gid;
+          return mapped && mapped !== "default" && validGroupIds.has(mapped) ? mapped : "default";
+        };
+        const seen = /* @__PURE__ */ new Set();
+        const items = [];
+        if (cfg) {
+          const acctMetas = await uploads.listAccountMetas(cfg.library);
+          if (full) {
+            const fullRows = await mapLimit(acctMetas, 6, async (m) => {
+              try {
+                const it = await readItemUnified(m.id);
+                return it ? { ...it, group_id: normGroup(it.group_id, false) } : null;
+              } catch {
+                return { ...m, content: "", group_id: normGroup(m.group_id, false), origin: "account" };
+              }
+            });
+            for (const it of fullRows) {
+              if (!it) continue;
+              seen.add(it.id);
+              items.push(it);
+            }
+          } else {
+            for (const m of acctMetas) {
+              seen.add(m.id);
+              items.push({
+                ...m,
+                group_id: normGroup(m.group_id, false),
+                origin: "account",
+                sync_state: m.sync_state || "synced"
+              });
+            }
+          }
+        }
+        const localRows = await localIndex();
+        if (full) {
+          const fullLocals = await mapLimit(localRows, 8, async (m) => {
+            if (seen.has(m.id)) return null;
+            const it = await store.get("item:" + m.id, "json");
+            return it ? { ...it, group_id: normGroup(it.group_id, true), origin: "local", sync_state: "local" } : null;
+          });
+          for (const it of fullLocals) if (it) items.push(it);
+        } else {
+          for (const m of localRows) {
+            if (seen.has(m.id)) continue;
+            items.push({
+              ...m,
+              group_id: normGroup(m.group_id, true),
+              origin: "local",
+              sync_state: "local"
+            });
+          }
+        }
+        items.sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+        return { items, connected: !!cfg };
+      }
+      const mItem = p.match(/^\/api\/item\/([a-f0-9]+)$/);
+      if (mItem) {
+        const id = mItem[1];
+        if (method === "GET") {
+          const it = await readItemUnified(id);
+          if (!it) throw new LibraryError("条目不存在", 404);
+          return it;
+        }
+        if (method === "DELETE") {
+          const removed = await deleteItemUnified(id);
+          if (!removed) throw new LibraryError("条目不存在", 404);
+          return { ok: true };
+        }
+      }
+      if (p === "/api/groups" && method === "GET") {
+        const { groups } = await mergedGroups(cfg);
+        return { groups: [{ id: "default", name: "默认", builtin: true }, ...groups] };
+      }
+      if (p === "/api/groups" && method === "POST") {
+        if (!cfg) return collection(store, method, p, body, params);
+        const localGroups = await getGroups(store);
+        const isLocalOnly = body.id && localGroups.some((g) => g.id === body.id) && !(await store.get(acctGroupsKey(cfg.library), "json") || []).some((g) => g.id === body.id);
+        if (isLocalOnly && (body.action === "rename" || body.action === "delete")) {
+          return collection(store, method, p, body, params);
+        }
+        const res = await uploads.call(cfg, "/api/groups", body);
+        try {
+          await uploads.pull();
+        } catch {
+        }
+        return res;
+      }
+      if (p === "/api/group/assign" && method === "POST") {
+        const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === "string") : [];
+        if (!ids.length || ids.length > 200) throw new LibraryError("ids 不合法(1~200 条)");
+        const { groups, localGroups } = await mergedGroups(cfg);
+        const targetGroup = body.group_id === "default" ? null : groups.find((g) => g.id === body.group_id);
+        if (body.group_id !== "default" && !targetGroup) throw new LibraryError("目标分组不存在");
+        let ok = 0, fail = 0;
+        const ts = now();
+        for (const id of ids) {
+          const localItem = await store.get("item:" + id, "json");
+          if (localItem) {
+            let localGid = "default";
+            if (targetGroup) {
+              const match = localGroups.find((g) => g.id === targetGroup.id || g.name === targetGroup.name);
+              if (match) localGid = match.id;
+              else {
+                localGid = targetGroup.id;
+                localGroups.push({ id: targetGroup.id, name: targetGroup.name });
+                await store.put("groups", JSON.stringify(localGroups));
+              }
+            }
+            localItem.group_id = localGid;
+            localItem.group_updated_at = ts;
+            localItem.updated_at = Math.max(localItem.updated_at || 0, ts);
+            await persistLocal(localItem);
+            ok++;
+            continue;
+          }
+          if (cfg) {
+            const meta = await store.get(acctMetaKey(cfg.library, id), "json");
+            if (meta) {
+              const nextGid = targetGroup ? targetGroup.id : "default";
+              const isPendingCreate = meta.sync_state === "pending_create";
+              const nextMeta = {
+                ...meta,
+                group_id: nextGid,
+                group_updated_at: ts,
+                updated_at: Math.max(meta.updated_at || 0, ts),
+                sync_state: isPendingCreate ? "pending_create" : "pending_patch"
+              };
+              const entries = [[acctMetaKey(cfg.library, id), JSON.stringify(nextMeta)]];
+              const cachedBody = await store.get(acctBodyKey(cfg.library, id), "json");
+              if (cachedBody) {
+                entries.push([acctBodyKey(cfg.library, id), JSON.stringify({ ...cachedBody, group_id: nextGid, group_updated_at: ts, updated_at: nextMeta.updated_at })]);
+              }
+              if (!isPendingCreate) {
+                entries.push([acctOpKey(cfg.library, id), JSON.stringify({ op: "patch", state: "pending", attempts: 0, at: 0 })]);
+              }
+              await store.batch(entries);
+              ok++;
+              continue;
+            }
+          }
+          fail++;
+        }
+        if (cfg && ok && !cfg.paused) uploads.kick();
+        return { ok, fail };
+      }
+      if (p === "/api/kb/metadata" && method === "GET") {
+        const { items: all } = await api("GET", "/api/items", {});
+        const sorted = [...all].sort((a, b) => a.id.localeCompare(b.id));
+        const offset = Math.max(0, parseInt(params.get("cursor") || "0", 10) || 0);
+        const limit = Math.min(40, Math.max(1, parseInt(params.get("limit") || "25", 10) || 25));
+        const page = sorted.slice(offset, offset + limit).map((it) => ({
+          id: it.id,
+          title: it.title,
+          url: it.url,
+          site: it.site,
+          type: it.type,
+          group_id: it.group_id || "default",
+          created_at: it.created_at,
+          has_content: !!it.has_content,
+          summary: String(it.summary || "").slice(0, 2e3)
+        }));
+        const next = offset + page.length;
+        return { total: sorted.length, items: page, next_cursor: next < sorted.length ? String(next) : null };
+      }
+      throw new Error("本地脚本未配置 AI 服务，请使用扩展的 AI 设置或原云端模式。");
     }
     return {
       kv,
@@ -671,7 +1606,7 @@
       info,
       backupPlan,
       backup,
-      restore: (backup2) => store.importLibrary(backup2),
+      restore: (data) => store.importLibrary(data),
       action: (name, payload) => name === "recount" ? info(true) : uploads.control(name, payload)
     };
   }
@@ -708,9 +1643,16 @@
           throw error;
         }
       },
-      async list({ prefix }) {
-        const keys = gm.keys().filter((k) => k.startsWith(NS + prefix)).map((k) => ({ name: k.slice(NS.length) }));
-        return { keys, list_complete: true };
+      async list({ prefix, cursor, limit }) {
+        const keys = gm.keys().filter((k) => k.startsWith(NS + prefix) && (!cursor || k > NS + cursor));
+        if (limit) keys.sort();
+        const page = limit ? keys.slice(0, limit) : keys;
+        const complete = page.length === keys.length;
+        return {
+          keys: page.map((k) => ({ name: k.slice(NS.length) })),
+          list_complete: complete,
+          cursor: complete ? "" : page[page.length - 1].slice(NS.length)
+        };
       },
       async importLibrary(backup) {
         validateBackup(backup);
@@ -749,7 +1691,8 @@
           } catch {
             data = {};
           }
-          resolve({ status: r.status, data });
+          const retryAfter = /^retry-after:\s*([^\r\n]+)/im.exec(r.responseHeaders || "")?.[1];
+          resolve({ status: r.status, data, retryAfter });
         },
         onabort: () => reject(new Error("上传已取消")),
         ontimeout: () => reject(new Error("连接超时")),
@@ -769,8 +1712,8 @@
   var ALLOWED_ACTIONS = /* @__PURE__ */ new Set([
     "recount",
     "configure",
-    "auto",
-    "uploadAll",
+    "sync",
+    "moveToAccount",
     "pause",
     "resume",
     "retry",
@@ -779,30 +1722,30 @@
   var PENDING_TEXT = {
     recount: "正在重新核算…",
     configure: "正在调起外部配置…",
-    auto: "正在更新自动上传…",
-    uploadAll: "正在补传历史资料…",
-    pause: "正在暂停上传…",
-    resume: "正在继续上传…",
+    sync: "正在同步云端账号…",
+    moveToAccount: "正在移入当前账号…",
+    pause: "正在暂停同步…",
+    resume: "正在继续同步…",
     retry: "正在重试失败项…",
-    disconnect: "正在断开连接…"
+    disconnect: "正在断开连接并清理账号缓存…"
   };
   var DONE_TEXT = {
     recount: "已重新核算用量。",
     configure: "已调起外部配置。",
-    auto: "自动上传设置已更新。",
-    uploadAll: "已开始补传历史资料。",
-    pause: "已暂停上传。",
-    resume: "已继续上传。",
+    sync: "已与云端账号同步。",
+    moveToAccount: "已移入当前账号并开始同步。",
+    pause: "已暂停同步。",
+    resume: "已继续同步。",
     retry: "已开始重试失败项。",
-    disconnect: "已断开连接。"
+    disconnect: "已断开连接并清理账号缓存，仅本机资料已保留。"
   };
   var ACTION_LABELS = {
     recount: "重新核算",
     configure: "调起外部配置",
-    auto: "更新自动上传",
-    uploadAll: "补传历史资料",
-    pause: "暂停上传",
-    resume: "继续上传",
+    sync: "立即同步",
+    moveToAccount: "移入当前账号",
+    pause: "暂停同步",
+    resume: "继续同步",
     retry: "重试失败项",
     disconnect: "断开连接"
   };
@@ -854,7 +1797,7 @@
       return /[?#@]/.test(raw) ? "已配置地址" : raw;
     }
   }
-  function createStoragePanel({ getInfo, action, extension, makeButton, playAnim } = {}) {
+  function createStoragePanel({ getInfo, action, extension, makeButton, playAnim, onChanged } = {}) {
     if (typeof getInfo !== "function") throw new TypeError("createStoragePanel 需要 getInfo 函数");
     if (typeof action !== "function") throw new TypeError("createStoragePanel 需要 action 函数");
     const doc = globalThis.document;
@@ -884,7 +1827,7 @@
     };
     const root = el("details", { class: "wi-storage-panel", "data-wi-storage-panel": "1" });
     const meta = el("span", { class: "wi-sp-meta" });
-    root.append(el("summary", null, el("span", null, "存储与上传"), meta));
+    root.append(el("summary", null, el("span", null, "存储与同步"), meta));
     let body = null;
     const button = (label, onClick, options = {}) => {
       const node = makeButton(label, (event) => {
@@ -896,7 +1839,7 @@
       else if (options.variant === "danger") node.className += " wi-local-danger";
       if (options.title) node.title = options.title;
       if (options.pressed != null) node.setAttribute("aria-pressed", String(options.pressed));
-      node.disabled = Boolean(busy || options.disabled);
+      node.disabled = Boolean(busy && !options.allowBusy || options.disabled);
       return node;
     };
     const view = () => {
@@ -906,16 +1849,19 @@
         count: toNumber(src.count),
         bytes: toNumber(src.bytes),
         byKind,
-        pending: toNumber(src.pending),
-        pendingBytes: toNumber(src.pendingBytes),
-        historyIds: Array.isArray(src.historyIds) ? src.historyIds : [],
-        historyBytes: toNumber(src.historyBytes),
+        localCount: toNumber(src.localCount) ?? 0,
+        localBytes: toNumber(src.localBytes) ?? 0,
+        localIds: Array.isArray(src.localIds) ? src.localIds : [],
+        accountCount: toNumber(src.accountCount) ?? 0,
+        pending: toNumber(src.pending) ?? 0,
+        pendingBytes: toNumber(src.pendingBytes) ?? 0,
+        unsyncedCount: toNumber(src.unsyncedCount) ?? 0,
         session: src.session,
-        failed: toNumber(src.failed),
-        uploaded: toNumber(src.uploaded),
+        failed: toNumber(src.failed) ?? 0,
+        failures: Array.isArray(src.failures) ? src.failures : [],
+        waitMs: toNumber(src.waitMs) ?? 0,
         connected: src.connected === true,
         endpoint: safeEndpoint(src.endpoint),
-        auto: src.auto === true,
         paused: src.paused === true,
         running: src.running === true,
         lastError: toText(src.lastError),
@@ -960,6 +1906,7 @@
       return Promise.resolve().then(() => action(name, info?.session && !["configure", "recount"].includes(name) ? { ...payload, session: info.session } : payload)).then(() => {
         busy = "";
         notice = { text: DONE_TEXT[name], isError: false };
+        if (["sync", "moveToAccount", "disconnect"].includes(name)) onChanged?.();
         return refresh();
       }).catch((error) => {
         busy = "";
@@ -972,46 +1919,37 @@
       pendingConfirm = spec;
       notice = null;
       render();
+      body?.querySelector?.(".wi-sp-confirm")?.scrollIntoView?.({ block: "nearest" });
     }
-    const uploadSpec = (v) => ({
-      name: "uploadAll",
-      payload: { ids: v.historyIds, session: v.session },
-      title: "确认补传历史资料",
+    const moveSpec = (v) => ({
+      name: "moveToAccount",
+      payload: { ids: v.localIds, session: v.session },
+      title: "确认移入当前账号",
       lines: [
-        `将把 ${v.historyIds.length} 条历史资料（约 ${formatBytes(v.historyBytes)}）发送到 ${v.endpoint}。`,
-        "默认只上传开启之后新增的资料，历史补传需要你手动确认。",
-        "上传失败不影响本机资料，可稍后重试。"
+        `将把 ${v.localIds.length} 条仅本机资料（约 ${formatBytes(v.localBytes)}）移入 ${v.endpoint}。`,
+        "移入后归属该云端账号多端统一管理，同名分组会自动合并。",
+        "若网络暂时异常，资料会安全保留在待同步队列中，不会丢失。"
       ],
-      confirmLabel: "确认补传历史"
-    });
-    const autoOnSpec = () => ({
-      name: "auto",
-      payload: { enabled: true },
-      title: "确认开启自动上传",
-      lines: [
-        "开启后，今后新增的资料会自动上传到已连接的 Cloudflare。",
-        "历史资料不会补传，需要时请手动补传。"
-      ],
-      confirmLabel: "确认开启"
+      confirmLabel: "确认移入"
     });
     const retrySpec = (v) => ({
       name: "retry",
       payload: void 0,
       title: "确认重试失败项",
       lines: [
-        `将重新发送 ${formatCount(v.failed)} 条上传失败的资料。`,
-        "已经成功的条目不会重复上传。"
+        `将重新同步 ${formatCount(v.failed)} 条失败的任务。`,
+        "已经同步成功的条目不会重复上传。"
       ],
       confirmLabel: "确认重试"
     });
-    const disconnectSpec = () => ({
+    const disconnectSpec = (v) => ({
       name: "disconnect",
-      payload: void 0,
+      payload: { keepUnsynced: true },
       title: "确认断开连接",
       lines: [
-        "断开后停止上传，本机资料全部保留。",
-        "已经上传到云端的资料不会删除。",
-        "未完成的待传任务会暂停，重新连接后可继续。"
+        "断开后将退出当前云端账号，并清理本机上的云端账号缓存（云端资料完好保留，重连即可恢复）。",
+        "仅本机资料全部保留，不受影响。",
+        ...v.unsyncedCount > 0 ? [`当前有 ${formatCount(v.unsyncedCount)} 条离线新收藏尚未上传，断开后将自动转存回「仅本机」保留。`] : []
       ],
       confirmLabel: "确认断开"
     });
@@ -1023,7 +1961,7 @@
       else if (v.failed) parts.push(`${formatCount(v.failed)} 条失败`);
       else if (v.warning || v.lastError) parts.push("有提醒");
       else if (v.connected && v.paused) parts.push("已暂停");
-      else if (v.connected && v.pending) parts.push(`待传 ${formatCount(v.pending)} 条`);
+      else if (v.connected && v.pending) parts.push(`待同步 ${formatCount(v.pending)} 条`);
       else if (v.connected) parts.push("已连接");
       return parts.join(" · ");
     }
@@ -1050,60 +1988,69 @@
             "div",
             { class: "wi-local-actions" },
             button("重新核算", () => run("recount"), { title: "按现有条目重新统计条数与字节" }),
-            button("刷新", () => refresh(), { title: "更新用量和上传进度" })
+            button("刷新", () => refresh(), { title: "更新用量和同步进度" })
           )
         ),
         breakdown.length ? el("ul", { class: "wi-sp-kinds" }, ...breakdown) : null,
         el("p", { class: "wi-sp-note" }, `估算 ${bytes || "—"}，不等于设备实际磁盘占用。`)
       );
     }
-    function uploadRow(v) {
+    function accountRow(v) {
       const lines = [];
       const actions = el("div", { class: "wi-local-actions" });
       if (v.connected) {
-        const state = v.paused ? "上传已暂停" : v.running ? "正在上传…" : "已连接 Cloudflare";
+        const state = v.paused ? "同步已暂停" : v.running ? "正在同步…" : "已连接 Cloudflare";
         lines.push(el("p", null, [state, v.endpoint].filter(Boolean).join(" · ")));
+        const parts = [`账号资料 ${formatCount(v.accountCount)} 条`];
+        if (v.localCount > 0) parts.push(`仅本机 ${formatCount(v.localCount)} 条`);
+        if (v.pending > 0) parts.push(`待同步 ${formatCount(v.pending)} 条`);
+        lines.push(el("p", null, parts.join(" · ")));
       } else {
-        lines.push(el("p", null, "未连接，资料只保存在本机。"));
+        lines.push(el("p", null, "未连接，收藏仅保存在本机。"));
       }
-      if (v.connected || v.pending || v.failed || v.uploaded) {
-        const pending = v.pendingBytes ? `（约 ${formatBytes(v.pendingBytes)}）` : "";
-        lines.push(el("p", null, `已上传 ${formatCount(v.uploaded)} 条 · 待传 ${formatCount(v.pending)} 条${pending}`));
-      }
-      if (v.failed) lines.push(el("p", { class: "wi-sp-error" }, `${formatCount(v.failed)} 条上传失败，可重试。`));
+      if (v.failed) lines.push(el("p", { class: "wi-sp-error" }, `${formatCount(v.failed)} 条同步失败，可重试。`));
       if (v.lastError) lines.push(el("p", { class: "wi-sp-error" }, `最近错误：${v.lastError}`));
+      if (v.connected && v.waitMs > 0 && v.pending) {
+        lines.push(el("p", null, `同步间隔中，约 ${Math.ceil(v.waitMs / 1e3)} 秒后再试。`));
+      }
+      if (v.failed && v.failures.length) {
+        lines.push(el(
+          "details",
+          null,
+          el("summary", null, "查看失败项（最多 5 条）"),
+          ...v.failures.map((row) => el("p", null, [row.title, row.reason].join(" · ")))
+        ));
+      }
       if (v.warning) lines.push(el("p", { class: "wi-sp-error" }, v.warning));
       if (v.connected) {
-        lines.push(el("p", { class: "wi-sp-hint" }, "自动上传仅适用于开启后新增的资料，历史资料不会自动补传。"));
-        lines.push(el("p", { class: "wi-sp-hint" }, isExtension ? "扩展可在后台继续上传。点「刷新」查看进度。" : "关闭网页会中断上传，再次打开面板时恢复。点「刷新」查看进度。"));
-        actions.append(
-          button(v.auto ? "自动上传：已开启" : "自动上传：已关闭", () => {
-            if (v.auto) run("auto", { enabled: false });
-            else ask(autoOnSpec());
-          }, { pressed: v.auto, title: "切换今后新增资料的自动上传" }),
-          button("补传历史资料", () => ask(uploadSpec(v)), {
+        lines.push(el("p", { class: "wi-sp-hint" }, isExtension ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。" : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
+        actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
+        if (v.localIds.length > 0) {
+          actions.append(button(`移入当前账号（${v.localIds.length}）`, () => ask(moveSpec(v)), {
             variant: "primary",
-            disabled: !v.historyIds.length,
-            title: !v.historyIds.length ? "没有未入队的历史资料" : "需要确认后才会补传历史"
-          })
-        );
-        if (v.paused) actions.append(button("继续上传", () => run("resume")));
-        else if (v.running || v.pending) actions.append(button("暂停上传", () => run("pause")));
+            title: "将仅本机资料移入当前云端账号统一管理"
+          }));
+        }
+        if (v.paused) actions.append(button("继续同步", () => run("resume")));
+        else if (v.running || v.pending) actions.append(button("暂停同步", () => run("pause")));
         if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
       }
-      actions.append(button("配置 Cloudflare", () => run("configure"), {
+      const connection = v.connected ? el("div", { class: "wi-local-actions wi-sp-upload-actions" }) : actions;
+      connection.append(button("配置 Cloudflare", () => run("configure"), {
         variant: v.connected ? void 0 : "primary",
         title: "打开连接设置"
       }));
-      if (v.connected) actions.append(button("断开连接", () => ask(disconnectSpec()), { variant: "danger" }));
-      if (!v.connected && !v.pending && !v.failed && !v.uploaded && !v.lastError && !v.warning) {
+      if (v.connected) {
+        connection.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
+      }
+      if (!v.connected && !v.failed && !v.lastError && !v.warning) {
         return el(
           "section",
           { class: "wi-local-row wi-sp-section" },
           el(
             "div",
             { class: "wi-sp-head" },
-            el("div", null, el("h3", null, "Cloudflare 上传"), ...lines),
+            el("div", null, el("h3", null, "Cloudflare 账号"), ...lines),
             actions
           )
         );
@@ -1112,9 +2059,10 @@
       return el(
         "section",
         { class: "wi-local-row wi-sp-section" },
-        el("h3", null, "Cloudflare 上传"),
+        el("h3", null, "Cloudflare 账号"),
         el("div", { class: "wi-sp-upload-meta" }, ...lines),
-        actions
+        actions,
+        v.connected ? connection : null
       );
     }
     function confirmBox() {
@@ -1154,7 +2102,7 @@
       if (!body) return;
       body.replaceChildren(...[
         usageRow(v),
-        uploadRow(v),
+        accountRow(v),
         pendingConfirm ? confirmBox() : null,
         statusBox()
       ].filter(Boolean));
@@ -1360,7 +2308,7 @@
   }
 
   // userscript/src/ui/local.css
-  var local_default = '[data-wi-ui] .wi-local-settings {\n  --local-bg: var(--wi-bg, #fbfbfa);\n  --local-bg2: var(--wi-bg2, #efefec);\n  --local-surface: var(--wi-card, #f3f3f0);\n  --local-elevated: var(--wi-surface, #ffffff);\n  --local-line: var(--wi-border, rgba(24, 24, 27, 0.08));\n  --local-line-strong: var(--wi-border-strong, rgba(24, 24, 27, 0.14));\n  --local-text: var(--wi-text, #18181b);\n  --local-sub: var(--wi-sub, #68686f);\n  --local-muted: var(--wi-muted, #94949c);\n  --local-primary-bg: var(--wi-primary-bg, #18181b);\n  --local-primary-fg: var(--wi-primary-fg, #ffffff);\n  --local-accent: var(--wi-accent, #3b6ff5);\n  --local-accent-soft: var(--wi-accent-soft, rgba(59, 111, 245, 0.12));\n  --local-ok: var(--wi-ok, #299764);\n  --local-ok-soft: var(--wi-ok-soft, rgba(41, 151, 100, 0.14));\n  --local-danger: var(--wi-danger, #e5484d);\n  --local-danger-soft: var(--wi-danger-soft, rgba(229, 72, 77, 0.12));\n  --local-card-shadow: var(--wi-card-shadow, 0 2px 6px rgba(0, 0, 0, 0.03), 0 1px 2px rgba(0, 0, 0, 0.02));\n  --local-pill-shadow: var(--wi-pill-shadow, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04));\n  color: var(--local-text);\n  padding: 0 0 4px;\n}\n\n@media (prefers-color-scheme: dark) {\n  [data-wi-ui] .wi-local-settings {\n    --local-bg: var(--wi-bg, #16171b);\n    --local-bg2: var(--wi-bg2, #202228);\n    --local-surface: var(--wi-card, #1c1e24);\n    --local-elevated: var(--wi-surface, #262932);\n    --local-line: var(--wi-border, rgba(255, 255, 255, 0.08));\n    --local-line-strong: var(--wi-border-strong, rgba(255, 255, 255, 0.15));\n    --local-text: var(--wi-text, #f3f4f6);\n    --local-sub: var(--wi-sub, #9ca3af);\n    --local-muted: var(--wi-muted, #6b7280);\n    --local-primary-bg: var(--wi-primary-bg, #f3f4f6);\n    --local-primary-fg: var(--wi-primary-fg, #111215);\n    --local-accent: var(--wi-accent, #5b8def);\n    --local-accent-soft: var(--wi-accent-soft, rgba(91, 141, 239, 0.14));\n    --local-ok: var(--wi-ok, #3dd68c);\n    --local-ok-soft: var(--wi-ok-soft, rgba(61, 214, 140, 0.14));\n    --local-danger: var(--wi-danger, #f2555a);\n    --local-danger-soft: var(--wi-danger-soft, rgba(242, 85, 90, 0.14));\n    --local-card-shadow: var(--wi-card-shadow, 0 2px 8px rgba(0, 0, 0, 0.24));\n    --local-pill-shadow: var(--wi-pill-shadow, 0 2px 6px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.24));\n  }\n}\n\n[data-wi-ui] .wi-local-settings :is(h2, h3, p, ul) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  font-family: inherit;\n}\n\n[data-wi-ui] .wi-local-heading {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 0 2px;\n  margin: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-heading h2 {\n  font-size: 13.5px;\n  font-weight: 600;\n  letter-spacing: -0.01em;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 3px 9px;\n  border-radius: 9999px;\n  background: var(--local-ok-soft);\n  color: var(--local-ok);\n  font-size: 11px;\n  font-weight: 600;\n  line-height: 1.3;\n}\n\n[data-wi-ui] .wi-local-badge::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-radius: 50%;\n  background: currentColor;\n  flex: none;\n}\n\n[data-wi-ui] .wi-local-surface {\n  border: 1px solid var(--local-line);\n  border-radius: 18px;\n  background: var(--local-surface);\n  box-shadow: var(--local-card-shadow);\n  padding: 2px 14px;\n}\n\n[data-wi-ui] .wi-local-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px 14px;\n  padding: 12px 0;\n}\n\n[data-wi-ui] .wi-local-row + .wi-local-row,\n[data-wi-ui] .wi-local-status + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details:not(:first-child) {\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-local-row h3,\n[data-wi-ui] .wi-local-surface > details > summary {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-row p,\n[data-wi-ui] .wi-local-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-local-row p {\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-local-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n[data-wi-ui] .wi-local-row .wi-btn {\n  padding: 5px 12px;\n  font-size: 12px;\n  line-height: 1.35;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-primary {\n  background: var(--local-primary-bg) !important;\n  color: var(--local-primary-fg) !important;\n  border-color: transparent !important;\n  font-weight: 600;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-danger {\n  background: var(--local-danger-soft) !important;\n  color: var(--local-danger) !important;\n  border-color: transparent !important;\n  box-shadow: none !important;\n}\n\n[data-wi-ui] .wi-local-status:empty {\n  display: none;\n}\n\n[data-wi-ui] .wi-local-status:not(:empty) {\n  padding: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary {\n  min-height: 44px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  cursor: pointer;\n  user-select: none;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary::before {\n  content: "";\n  width: 6px;\n  height: 6px;\n  border-right: 1.6px solid var(--local-sub);\n  border-bottom: 1.6px solid var(--local-sub);\n  flex: none;\n  rotate: -45deg;\n  margin-left: 1px;\n}\n\n[data-wi-ui] .wi-local-surface > details[open] > summary::before {\n  rotate: 45deg;\n}\n\n@media (prefers-reduced-motion: no-preference) {\n  [data-wi-ui] .wi-local-surface > details > summary::before {\n    transition: rotate 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;\n  }\n}\n\n[data-wi-ui] .wi-local-surface > details > summary:hover::before {\n  border-color: var(--local-text);\n}\n\n[data-wi-ui] .wi-local-surface > details[open] {\n  padding-bottom: 12px;\n}\n\n[data-wi-ui] .wi-storage-panel > summary > :first-child {\n  flex: none;\n}\n\n[data-wi-ui] .wi-sp-meta {\n  margin-left: auto;\n  color: var(--local-sub);\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 9999px;\n  padding: 2px 9px;\n  font-size: 11px;\n  font-weight: 500;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n[data-wi-ui] .wi-sp-body {\n  overflow-wrap: anywhere;\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 13px;\n  padding: 11px 12px;\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-sp-section {\n  display: block;\n  padding: 0;\n}\n\n[data-wi-ui] .wi-sp-section + .wi-sp-section {\n  margin-top: 11px;\n  padding-top: 11px;\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-section h3 {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--local-text);\n}\n\n[data-wi-ui] .wi-sp-kinds {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));\n  gap: 6px;\n  margin: 8px 0 6px;\n  list-style: none;\n  font-size: 11.5px;\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-sp-kinds li {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 5px 9px;\n  border-radius: 9px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n  color: var(--local-text);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-sp-kinds li > :last-child {\n  color: var(--local-sub);\n  font-weight: 400;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n}\n\n[data-wi-ui] .wi-sp-note {\n  margin-top: 4px;\n  font-size: 11px;\n  line-height: 1.45;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta {\n  margin-top: 5px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n[data-wi-ui] .wi-sp-upload-meta p {\n  margin-top: 0;\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-upload-meta .wi-sp-hint {\n  font-size: 11px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-actions {\n  margin-top: 9px;\n}\n\n[data-wi-ui] .wi-sp-confirm {\n  margin-top: 10px;\n  padding: 10px 12px;\n  border-radius: 12px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line-strong);\n  box-shadow: var(--local-pill-shadow);\n  flex-direction: column;\n  align-items: stretch;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-confirm p + p {\n  margin-top: 3px;\n}\n\n[data-wi-ui] .wi-sp-status-box {\n  margin-top: 8px;\n  padding-top: 8px;\n  border-top: 1px solid var(--local-line);\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-body .wi-sp-error {\n  color: var(--local-danger);\n  font-weight: 500;\n}\n\n@media (pointer: coarse) {\n  [data-wi-ui] .wi-local-row .wi-btn {\n    min-height: 44px;\n    padding: 8px 15px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  [data-wi-ui] .wi-local-surface > details > summary::before {\n    transition: none;\n  }\n}\n\n@media (max-width: 440px) {\n  [data-wi-ui].wi-local-panel .wi-local-header {\n    flex-wrap: wrap;\n    row-gap: 8px;\n  }\n  [data-wi-ui].wi-local-panel .wi-position-hint {\n    display: none;\n  }\n  [data-wi-ui] .wi-local-surface {\n    padding: 2px 12px;\n  }\n}\n';
+  var local_default = '[data-wi-ui] .wi-local-settings {\n  --local-bg: var(--wi-bg, #fbfbfa);\n  --local-bg2: var(--wi-bg2, #efefec);\n  --local-surface: var(--wi-card, #f3f3f0);\n  --local-elevated: var(--wi-surface, #ffffff);\n  --local-line: var(--wi-border, rgba(24, 24, 27, 0.08));\n  --local-line-strong: var(--wi-border-strong, rgba(24, 24, 27, 0.14));\n  --local-text: var(--wi-text, #18181b);\n  --local-sub: var(--wi-sub, #68686f);\n  --local-muted: var(--wi-muted, #94949c);\n  --local-primary-bg: var(--wi-primary-bg, #18181b);\n  --local-primary-fg: var(--wi-primary-fg, #ffffff);\n  --local-accent: var(--wi-accent, #3b6ff5);\n  --local-accent-soft: var(--wi-accent-soft, rgba(59, 111, 245, 0.12));\n  --local-ok: var(--wi-ok, #299764);\n  --local-ok-soft: var(--wi-ok-soft, rgba(41, 151, 100, 0.14));\n  --local-danger: var(--wi-danger, #e5484d);\n  --local-danger-soft: var(--wi-danger-soft, rgba(229, 72, 77, 0.12));\n  --local-card-shadow: var(--wi-card-shadow, 0 2px 6px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.03));\n  --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 8px 20px rgba(0, 0, 0, 0.07), 0 2px 6px rgba(0, 0, 0, 0.04));\n  --local-pill-shadow: var(--wi-pill-shadow, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04));\n  --local-well-shadow: inset 0 1px 2px rgba(24, 24, 27, 0.05);\n  --local-tile-shadow: 0 1px 3px rgba(24, 24, 27, 0.06), 0 1px 2px rgba(24, 24, 27, 0.03);\n  --local-tile-shadow-hover: 0 4px 12px rgba(24, 24, 27, 0.08), 0 1px 3px rgba(24, 24, 27, 0.04);\n  color: var(--local-text);\n  padding: 0 0 4px;\n}\n\n@media (prefers-color-scheme: dark) {\n  [data-wi-ui] .wi-local-settings {\n    --local-bg: var(--wi-bg, #16171b);\n    --local-bg2: var(--wi-bg2, #202228);\n    --local-surface: var(--wi-card, #1c1e24);\n    --local-elevated: var(--wi-surface, #262932);\n    --local-line: var(--wi-border, rgba(255, 255, 255, 0.08));\n    --local-line-strong: var(--wi-border-strong, rgba(255, 255, 255, 0.15));\n    --local-text: var(--wi-text, #f3f4f6);\n    --local-sub: var(--wi-sub, #9ca3af);\n    --local-muted: var(--wi-muted, #6b7280);\n    --local-primary-bg: var(--wi-primary-bg, #f3f4f6);\n    --local-primary-fg: var(--wi-primary-fg, #111215);\n    --local-accent: var(--wi-accent, #5b8def);\n    --local-accent-soft: var(--wi-accent-soft, rgba(91, 141, 239, 0.14));\n    --local-ok: var(--wi-ok, #3dd68c);\n    --local-ok-soft: var(--wi-ok-soft, rgba(61, 214, 140, 0.14));\n    --local-danger: var(--wi-danger, #f2555a);\n    --local-danger-soft: var(--wi-danger-soft, rgba(242, 85, 90, 0.14));\n    --local-card-shadow: var(--wi-card-shadow, 0 2px 8px rgba(0, 0, 0, 0.28));\n    --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 10px 24px rgba(0, 0, 0, 0.42), 0 4px 10px rgba(0, 0, 0, 0.26));\n    --local-pill-shadow: var(--wi-pill-shadow, 0 2px 6px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.24));\n    --local-well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.32);\n    --local-tile-shadow: 0 2px 6px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.04);\n    --local-tile-shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.07);\n  }\n}\n\n/* 使用 :where() 保持零额外优先级，防止重置覆盖后续 .wi-sp-* 间距 */\n[data-wi-ui] :where(.wi-local-settings) :where(h2, h3, p, ul) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  font-family: inherit;\n}\n\n[data-wi-ui] .wi-local-heading {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 0 2px;\n  margin: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-heading h2 {\n  font-size: 13.5px;\n  font-weight: 600;\n  letter-spacing: -0.01em;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 3px 9px;\n  border-radius: 9999px;\n  background: var(--local-ok-soft);\n  color: var(--local-ok);\n  font-size: 11px;\n  font-weight: 600;\n  line-height: 1.3;\n}\n\n[data-wi-ui] .wi-local-badge::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-radius: 50%;\n  background: currentColor;\n  flex: none;\n}\n\n[data-wi-ui] .wi-local-surface {\n  border: 1px solid var(--local-line);\n  border-radius: 18px;\n  background: var(--local-surface);\n  box-shadow: var(--local-card-shadow);\n  padding: 2px 14px;\n}\n\n[data-wi-ui] .wi-local-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px 14px;\n  padding: 12px 0;\n}\n\n[data-wi-ui] .wi-local-row + .wi-local-row,\n[data-wi-ui] .wi-local-status + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details:not(:first-child) {\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-local-row h3,\n[data-wi-ui] .wi-local-surface > details > summary {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-row p,\n[data-wi-ui] .wi-local-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-local-row p {\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-local-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n[data-wi-ui] .wi-local-row .wi-btn {\n  padding: 5px 12px;\n  font-size: 12px;\n  line-height: 1.35;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-primary {\n  background: var(--local-primary-bg) !important;\n  color: var(--local-primary-fg) !important;\n  border-color: transparent !important;\n  font-weight: 600;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-danger {\n  background: var(--local-danger-soft) !important;\n  color: var(--local-danger) !important;\n  border-color: transparent !important;\n  box-shadow: none !important;\n}\n\n[data-wi-ui] .wi-local-status:empty {\n  display: none;\n}\n\n[data-wi-ui] .wi-local-status:not(:empty) {\n  padding: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary {\n  min-height: 44px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  cursor: pointer;\n  user-select: none;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary::before {\n  content: "";\n  width: 6px;\n  height: 6px;\n  border-right: 1.6px solid var(--local-sub);\n  border-bottom: 1.6px solid var(--local-sub);\n  flex: none;\n  rotate: -45deg;\n  margin-left: 1px;\n}\n\n[data-wi-ui] .wi-local-surface > details[open] > summary::before {\n  rotate: 45deg;\n}\n\n@media (prefers-reduced-motion: no-preference) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before {\n    transition: rotate 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;\n  }\n}\n\n[data-wi-ui] .wi-local-surface > details > summary:hover::before {\n  border-color: var(--local-text);\n}\n\n[data-wi-ui] .wi-local-surface > details[open] {\n  padding-bottom: 12px;\n}\n\n[data-wi-ui] .wi-storage-panel > summary > :first-child {\n  flex: none;\n}\n\n[data-wi-ui] .wi-sp-meta {\n  margin-left: auto;\n  color: var(--local-sub);\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 9999px;\n  padding: 2px 9px;\n  font-size: 11px;\n  font-weight: 500;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n[data-wi-ui] .wi-sp-body {\n  overflow-wrap: anywhere;\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 13px;\n  box-shadow: var(--local-well-shadow);\n  padding: 12px;\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-sp-section {\n  display: block;\n  padding: 0;\n}\n\n[data-wi-ui] .wi-sp-section + .wi-sp-section {\n  margin-top: 12px;\n  padding-top: 12px;\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-section h3 {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--local-text);\n}\n\n[data-wi-ui] .wi-sp-kinds {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));\n  gap: 7px;\n  margin: 10px 0 8px;\n  list-style: none;\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-sp-kinds li {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 10px;\n  border-radius: 11px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n  box-shadow: var(--local-tile-shadow);\n  color: var(--local-text);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-sp-kinds li > :last-child {\n  color: var(--local-sub);\n  font-weight: 400;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n}\n\n[data-wi-ui] .wi-sp-note {\n  margin-top: 6px;\n  font-size: 11px;\n  line-height: 1.45;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta {\n  margin-top: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-upload-meta p {\n  margin-top: 0;\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-upload-meta .wi-sp-hint {\n  font-size: 11px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details {\n  margin-top: 4px;\n  padding: 6px 10px;\n  border-radius: 10px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  cursor: pointer;\n  font-size: 11.5px;\n  font-weight: 500;\n  color: var(--local-sub);\n  user-select: none;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-right: 1.5px solid currentColor;\n  border-bottom: 1.5px solid currentColor;\n  flex: none;\n  rotate: -45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details[open] > summary::before {\n  rotate: 45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > p {\n  margin-top: 4px;\n  font-size: 11px;\n  color: var(--local-danger);\n}\n\n[data-wi-ui] .wi-sp-upload-actions {\n  margin-top: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm {\n  margin-top: 12px;\n  padding: 12px 13px;\n  border-radius: 13px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line-strong);\n  box-shadow: var(--local-card-shadow-hover);\n  flex-direction: column;\n  align-items: stretch;\n  gap: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm p {\n  margin-top: 4px;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-confirm p + p {\n  margin-top: 3px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-status-box {\n  margin-top: 10px;\n  padding-top: 9px;\n  border-top: 1px solid var(--local-line);\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-body .wi-sp-error {\n  color: var(--local-danger);\n  font-weight: 500;\n}\n\n@media (pointer: coarse) {\n  [data-wi-ui] .wi-local-row .wi-btn {\n    min-height: 44px;\n    padding: 8px 15px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before,\n  [data-wi-ui] .wi-sp-import-list li {\n    transition: none;\n    translate: none;\n  }\n}\n\n@media (max-width: 440px) {\n  [data-wi-ui].wi-local-panel .wi-local-header {\n    flex-wrap: wrap;\n    row-gap: 8px;\n  }\n  [data-wi-ui].wi-local-panel .wi-position-hint {\n    display: none;\n  }\n  [data-wi-ui] .wi-local-surface {\n    padding: 2px 12px;\n  }\n}\n';
 
   // userscript/src/entry/runtime.js
   function openScriptLibrary() {
@@ -1393,7 +2341,7 @@
           const target = new URL(endpoint.trim());
           if (target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash)
             throw new Error("请输入 HTTPS Worker 根地址");
-          const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后请另行开启自动上传。");
+          const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后新收藏将自动同步到此账号。");
           if (!token?.trim()) return;
           return lib.action(name, { endpoint: target.origin, token });
         }
@@ -1607,6 +2555,15 @@
       ["path", { d: "M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" }],
       ["path", { d: "m2 2 20 20" }],
     ],
+    device: [
+      ["rect", { width: "18", height: "12", x: "3", y: "4", rx: "2" }],
+      ["line", { x1: "2", x2: "22", y1: "20", y2: "20" }],
+    ],
+    cloudUp: [
+      ["path", { d: "M12 13v8" }],
+      ["path", { d: "M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242" }],
+      ["path", { d: "m8 17 4-4 4 4" }],
+    ],
   };
 
   function svgIcon(name, size = 14) {
@@ -1700,6 +2657,7 @@
   --wi-ok-soft: ${C.okSoft};
   --wi-pill-shadow: ${C.pillShadow};
   --wi-card-shadow: ${C.cardShadow};
+  --wi-card-shadow-hover: ${C.cardShadowHover};
 }
 [data-wi-ui] *, [data-wi-ui] *::after { box-sizing: border-box; }
 [data-wi-ui] button, [data-wi-ui] input, [data-wi-ui] select, [data-wi-ui] textarea { font-family: inherit; }
@@ -2889,7 +3847,7 @@
     return base ? base + "/userscript.user.js" : "";
   };
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.9.4";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.10.0";
   let versionCache = null;
 
   function renderVersionFooter(el, v) {
@@ -3860,7 +4818,7 @@
       display: "none", position: "sticky", bottom: "6px", "z-index": "20",
       width: "fit-content", "max-width": "100%", margin: "12px auto 0",
       background: REDUCE_TRANSPARENCY ? C.surface : rgbaOf(C.surface, 0.94),
-      padding: "5px 10px", "border-radius": "9999px",
+      padding: "6px 12px", "border-radius": "22px",
       border: `1px solid ${C.borderStrong}`, "box-shadow": C.cardShadowHover,
       "align-items": "center", "justify-content": "center", gap: "2px", "flex-wrap": "wrap",
     });
@@ -4071,17 +5029,31 @@
       renderBar();
     }
 
+    let listAccountConnected = false;
+
     function refreshItems(manual = false) {
       refreshBtn.disabled = true;
       loadStatus.style.setProperty("color", C.sub);
       loadStatus.style.setProperty("display", "none");
       loadStatus.textContent = savedItemsCache ? "已显示本地缓存,正在刷新…" : "正在加载最新资料…";
-      return gmFetch("GET", "/api/items")
-        .then(({ items: remote }) => {
+      const path = library && manual ? "/api/items?sync=1" : "/api/items";
+      return gmFetch("GET", path)
+        .then(({ items: remote, connected }) => {
           if (connectionVersion !== savedConnectionVersion) return;
+          listAccountConnected = !!library && connected === true;
           mergeRemoteItems(remote);
           loadStatus.style.setProperty("display", "none");
           loadStatus.textContent = "已更新 · " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+          if (library && connected && !manual) {
+            gmFetch("GET", "/api/items?sync=1").then(({ items: synced, connected: still }) => {
+              if (connectionVersion !== savedConnectionVersion || !listEl.isConnected) return;
+              listAccountConnected = still === true;
+              mergeRemoteItems(synced);
+              loadGroups(true).then(() => {
+                if (connectionVersion === savedConnectionVersion && listEl.isConnected) renderGroupFilter();
+              }).catch(() => {});
+            }).catch(() => { /* 离线时继续展示本地缓存 */ });
+          }
         })
         .catch((e) => {
           if (connectionVersion !== savedConnectionVersion) return;
@@ -4171,7 +5143,7 @@
       let offset = 0;
       function more() {
         const next = visible.slice(offset, offset + 50);
-        for (const it of next) listEl.append(renderListItem(it, renderBar));
+        for (const it of next) listEl.append(renderListItem(it, renderBar, listAccountConnected));
         offset += next.length;
         if (offset < visible.length) {
           const button = mkBtn(`加载更多（${offset}/${visible.length}）`, undefined, false, () => {
@@ -4242,7 +5214,11 @@
         return;
       }
 
+      const selectedLocalIds = library && listAccountConnected
+        ? visible.filter((it) => selectedIds.has(it.id) && it.origin === "local").map((it) => it.id)
+        : [];
       const defs = [
+        ...(selectedLocalIds.length ? [["toCloud", "移入云端", C.accent, true, () => batchMoveToCloud(selectedLocalIds)]] : []),
         ["sum", "AI 总结", undefined, false, batchSummarize],
         ["chat", "就这些聊", C.accent, true, batchChat],
         ["move", "移动到分组", undefined, false, batchMoveStart],
@@ -4313,6 +5289,23 @@
       saveChatState();
       switchTab("chat");
       toast(`新会话:已注入 ${ids.length} 条资料摘要,上一会话已存入历史`);
+    }
+
+    function batchMoveToCloud(ids) {
+      if (!library || batchBusy || !ids.length) return;
+      if (!confirm(`将选中的 ${ids.length} 条仅本机资料移入当前云端账号统一管理？`)) return;
+      batchBusy = true;
+      renderBar();
+      library.action("moveToAccount", { ids })
+        .then(() => {
+          for (const id of ids) selectedIds.delete(id);
+          toast(`已将 ${ids.length} 条资料移入当前账号 ✓`);
+        })
+        .catch((e) => toast("移入失败: " + e.message, true))
+        .finally(() => {
+          batchBusy = false;
+          if (currentTab === "list") switchTab("list");
+        });
     }
 
     function clearSelection() {
@@ -4456,7 +5449,7 @@
     return cb;
   }
 
-  function renderListItem(it, onChange) {
+  function renderListItem(it, onChange, showOrigin = false) {
     const grid = savedListView === "grid";
     const isBili = it.type === "bilibili";
     const date = new Date(it.created_at).toLocaleDateString("zh-CN");
@@ -4504,6 +5497,18 @@
       color: isBili ? "#0ea5e9" : "#6366f1",
     }, svgIcon(isBili ? "tv" : "file", 10));
     const moreIcon = h("span", { color: C.muted, "flex-shrink": "0", display: "inline-flex" }, svgIcon("more", 15));
+    let originIcon = null;
+    if (showOrigin && it.origin === "local") {
+      originIcon = h("span", {
+        color: C.muted, display: "inline-flex", "align-items": "center", "flex-shrink": "0",
+      }, svgIcon("device", 12));
+      originIcon.title = "仅保存在本机，未归入云端账号";
+    } else if (showOrigin && (it.sync_state === "pending_create" || it.sync_state === "pending_patch")) {
+      originIcon = h("span", {
+        color: C.accent, display: "inline-flex", "align-items": "center", "flex-shrink": "0",
+      }, svgIcon("cloudUp", 12));
+      originIcon.title = "等待同步到云端";
+    }
 
     if (grid) {
       const cleanSummary = it.summary
@@ -4539,7 +5544,7 @@
           h("div", { display: "flex", "align-items": "center", gap: "5px", "min-width": "0", overflow: "hidden" },
             siteBadge,
             h("span", { overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }, `${it.site} · ${groupName}`)),
-          link),
+          h("span", { display: "inline-flex", "align-items": "center", gap: "4px", "flex-shrink": "0" }, originIcon, link)),
       );
       row.append(well, textBlock);
     } else {
@@ -4552,7 +5557,7 @@
         h("div", { "font-size": "12px", color: C.sub, "margin-top": "2px", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" },
           `${it.site}  ·  ${primaryTag}${it.status === "archived" ? "  ·  ✅ 已归档" : ""}`),
       );
-      row.append(cb, textBlock, moreIcon);
+      row.append(cb, textBlock, originIcon, moreIcon);
     }
     row.tabIndex = 0;
     row.setAttribute("aria-label", "查看详情: " + it.title);
@@ -4831,6 +5836,7 @@
     const sync = getRuntime().createStoragePanel({
       extension: !!localMode, getInfo: () => library.info(),
       action: (name, payload) => library.action(name, payload),
+      onChanged: () => { groupsLoaded = false; groupsPromise = null; savedItemsCache = null; },
       makeButton: (label, onClick, variant) => mkBtn(label,
         variant === "danger" ? C.danger : undefined, variant === "primary", onClick),
       playAnim,

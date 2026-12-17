@@ -322,5 +322,59 @@ t("缺少 library_id 返回 400",
     full.data.items.find((x) => x.id === item2.id)?.kind === "comment");
 }
 
+// ---- 账号空间同步:快照 / 字段级 LWW 合并 / 删除墓碑 ----
+{
+  const snapBad = await req("GET", "/api/sync/snapshot?library_id=" + "f".repeat(32));
+  t("snapshot 库 ID 不匹配返回 409", snapBad.status === 409);
+
+  const patchTarget = makeItem({ title: "原始标题", summary: "" });
+  await req("POST", "/api/sync/items", { library_id: lib, item: patchTarget, group_name: "" });
+
+  // 端 A 改分组(t=2000),端 B 生成总结(t=1500):按字段合并互不覆盖
+  const p1 = await req("POST", "/api/sync/patch", {
+    library_id: lib, id: patchTarget.id, group_name: "研究", group_id: "g-local", group_updated_at: 1800000002000,
+  });
+  const p2 = await req("POST", "/api/sync/patch", {
+    library_id: lib, id: patchTarget.id, summary: "端 B 总结", summarized_at: 1800000001500,
+  });
+  t("patch 支持按字段合并分组与总结(互不覆盖)",
+    p1.status === 200 && p2.status === 200
+    && p2.data.item.group_id === p1.data.item.group_id
+    && p2.data.item.has_summary === true && p2.data.item.summary === "端 B 总结");
+
+  // 较旧的分组修改不会覆盖较新的分组
+  const pOld = await req("POST", "/api/sync/patch", {
+    library_id: lib, id: patchTarget.id, group_name: "旧分组", group_id: "g-old", group_updated_at: 1800000001000,
+  });
+  t("较旧的 group_updated_at 不会覆盖新分组",
+    pOld.status === 200 && pOld.data.item.group_id === p1.data.item.group_id);
+
+  // sync/delete 幂等删除并写入墓碑
+  const d1 = await req("POST", "/api/sync/delete", { library_id: lib, id: patchTarget.id, deleted_at: 1800000003000 });
+  const d2 = await req("POST", "/api/sync/delete", { library_id: lib, id: patchTarget.id, deleted_at: 1800000003000 });
+  t("sync/delete 幂等删除并记录墓碑", d1.status === 200 && d2.status === 200 && d1.data.deleted_at === 1800000003000);
+
+  // 删除后再 patch 返回 410 deleted
+  const pDeleted = await req("POST", "/api/sync/patch", {
+    library_id: lib, id: patchTarget.id, title: "离线修改", updated_at: 1800000004000,
+  });
+  t("对已删除条目 patch 返回 410 deleted", pDeleted.status === 410 && pDeleted.data.deleted === true);
+
+  // 旧路由 DELETE /api/item/:id 同样写入墓碑
+  const legacyDel = makeItem({ title: "旧删除目标" });
+  await req("POST", "/api/sync/items", { library_id: lib, item: legacyDel, group_name: "" });
+  const delResp = await req("DELETE", "/api/item/" + legacyDel.id);
+  t("旧 DELETE /api/item/:id 正常删除", delResp.status === 200);
+
+  const snap = await req("GET", "/api/sync/snapshot?library_id=" + lib);
+  t("snapshot 返回元数据、分组和删除墓碑(不含 content)",
+    snap.status === 200 && snap.data.library_id === lib
+    && Array.isArray(snap.data.groups) && snap.data.groups.some((g) => g.name === "研究")
+    && snap.data.items.every((it) => !("content" in it))
+    && !snap.data.items.some((it) => it.id === patchTarget.id || it.id === legacyDel.id)
+    && snap.data.deleted.some((d) => d.id === patchTarget.id)
+    && snap.data.deleted.some((d) => d.id === legacyDel.id));
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

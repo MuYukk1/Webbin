@@ -6,7 +6,7 @@
 // 鉴权:请求头 x-token === 环境变量 TOKEN(部署前在 wrangler.toml 里修改)
 // /userscript.user.js 为公开路由(免鉴权),部署即最新,替代 jsDelivr 分发
 
-import { collection, LibraryError, newId, getGroups, groupResolver, parseKind } from "./userscript/src/core/collection.js";
+import { collection, LibraryError, newId, getGroups, groupResolver, parseKind, mapLimit } from "./userscript/src/core/collection.js";
 import userscriptSource from "./userscript/webbin.user.js";
 
 const JSON_HEADERS = {
@@ -53,6 +53,8 @@ async function getSettings(KV) {
 //   3) 分组同样存于 KV,并发上传同名分组可能产生重复组或短暂看不到新组,顺序重试会复用同名组。
 // 不依赖 Durable Objects 等付费/额外服务,保持 Workers Free 可用。
 const LIBRARY_KEY = "sync:library_id";
+const TOMBSTONE_PREFIX = "del:";
+const TOMBSTONE_TTL_SEC = 30 * 24 * 3600;
 const SYNC_ID_RE = /^[a-f0-9]{32}$/;
 const SYNC_ITEM_KEYS = new Set([
   "id", "url", "title", "site", "type", "content",
@@ -191,6 +193,106 @@ async function resolveSyncGroup(KV, name) {
   return { ok: true, id };
 }
 
+// Read-only migration. Bound the work per request even for old libraries
+// without KV metadata. Never send the full collection to the browser.
+async function exportPage(KV, params) {
+  const library_id = await getLibraryId(KV);
+  if (!library_id || params.get("library_id") !== library_id) return bad("资料库已更换，请重新连接", 409);
+  const id = params.get("id");
+  const cursor = params.get("cursor") || "";
+  if (cursor.length > 2048 || (id !== null && (!SYNC_ID_RE.test(id) || cursor))) return bad("无效的条目或分页参数");
+  const groups = await getGroups(KV);
+  const read = async key => {
+    const record = await KV.get(key, "json");
+    if (!record || key !== "item:" + record.id || !SYNC_ID_RE.test(record.id)) return null;
+    const group = groups.find(g => g.id === record.group_id);
+    const {id, title, url, type, site, created_at, kind, content, summary, summarized_at, status, archive} = record;
+    const item = {id, title, url, type, site, created_at, kind, content, summary, summarized_at, status,
+      group_id:group?.id || "default", archive:typeof archive === "string" ? archive : null};
+    return {item, group:group ? {id:group.id, name:group.name} : null};
+  };
+  if (id) {
+    const result = await read("item:" + id);
+    if (!result) return bad("云端未找到该条目，请刷新清单", 404);
+    return json({library_id, ...result});
+  }
+  const page = await KV.list({prefix:"item:", limit:10, ...(cursor ? {cursor} : {})});
+  const items = await mapLimit(page.keys, 2, async ({name}) => {
+    const row = await read(name);
+    if (!row) return null;
+    const {id, title, created_at, kind, type} = row.item;
+    return {id, title, created_at, kind, type, group_name:row.group?.name || "",
+      bytes:new TextEncoder().encode(JSON.stringify(row.item)).byteLength};
+  });
+  return json({library_id, items:items.filter(Boolean), cursor:page.list_complete ? "" : page.cursor});
+}
+
+async function recordTombstone(KV, id, deletedAt = Date.now()) {
+  const ts = typeof deletedAt === "number" && Number.isSafeInteger(deletedAt) && deletedAt > 0 ? deletedAt : Date.now();
+  await KV.put(TOMBSTONE_PREFIX + id, JSON.stringify({ id, deleted_at: ts }), { expirationTtl: TOMBSTONE_TTL_SEC });
+  return ts;
+}
+
+async function listKeysByPrefix(KV, prefix) {
+  const out = [];
+  let cursor;
+  do {
+    const page = await KV.list({ prefix, cursor });
+    out.push(...page.keys.map((k) => k.name));
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return out;
+}
+
+function summarizeSnapshotItem(it, resolveGroup) {
+  const cleanSummary = it.summary ? String(it.summary).slice(0, 320) : "";
+  return {
+    id: it.id,
+    url: it.url,
+    title: it.title,
+    site: it.site,
+    type: it.type,
+    ...(it.kind !== undefined ? { kind: it.kind } : {}),
+    group_id: resolveGroup(it),
+    created_at: it.created_at,
+    updated_at: it.updated_at || it.summarized_at || it.created_at || 0,
+    group_updated_at: it.group_updated_at || it.updated_at || it.created_at || 0,
+    summarized_at: it.summarized_at || 0,
+    has_content: !!it.content,
+    has_summary: !!it.summary,
+    summary: cleanSummary,
+    status: it.status || "pending",
+    archive: typeof it.archive === "string" ? it.archive : null,
+  };
+}
+
+async function syncSnapshot(KV, params) {
+  const library_id = await getLibraryId(KV);
+  if (!library_id || params.get("library_id") !== library_id) return bad("资料库已更换，请重新连接", 409);
+  const [groups, itemKeys, delKeys] = await Promise.all([
+    getGroups(KV),
+    listKeysByPrefix(KV, "item:"),
+    listKeysByPrefix(KV, TOMBSTONE_PREFIX),
+  ]);
+  const validGroups = new Set(groups.map((g) => g.id));
+  const resolveGroup = (it) => {
+    const g = (it && it.group_id) || "default";
+    return g === "default" || validGroups.has(g) ? g : "default";
+  };
+  const items = (await mapLimit(itemKeys, 16, async (key) => {
+    const it = await KV.get(key, "json");
+    if (!it || key !== "item:" + it.id || !SYNC_ID_RE.test(it.id)) return null;
+    return summarizeSnapshotItem(it, resolveGroup);
+  })).filter(Boolean);
+  items.sort((a, b) => b.created_at - a.created_at);
+  const deleted = (await mapLimit(delKeys, 16, async (key) => {
+    const rec = await KV.get(key, "json");
+    if (!rec || !SYNC_ID_RE.test(rec.id)) return null;
+    return { id: rec.id, deleted_at: Number(rec.deleted_at) || 0 };
+  })).filter(Boolean);
+  return json({ library_id, server_time: Date.now(), groups, items, deleted });
+}
+
 function sameSyncContent(existing, incoming) {
   return existing.id === incoming.id
     && existing.url === incoming.url
@@ -262,6 +364,105 @@ export default {
       return json({ version: 1, library_id });
     }
 
+    if (path === "/api/sync/export" && request.method === "GET") {
+      const result = await exportPage(KV, url.searchParams);
+      result.headers.set("cache-control", "private, no-store");
+      return result;
+    }
+
+    // ---- 同步:全量轻量快照(元数据 + 分组 + 30 天删除墓碑) ----
+    if (path === "/api/sync/snapshot" && request.method === "GET") {
+      const result = await syncSnapshot(KV, url.searchParams);
+      result.headers.set("cache-control", "private, no-store");
+      return result;
+    }
+
+    // ---- 同步:删除条目并写墓碑(幂等) ----
+    if (path === "/api/sync/delete" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return bad("请求体不是合法 JSON"); }
+      if (!isPlainObject(body)) return bad("请求体必须是对象");
+      if (typeof body.library_id !== "string" || !SYNC_ID_RE.test(body.library_id)) return bad("library_id 不合法");
+      const libraryId = await getLibraryId(KV);
+      if (!libraryId || body.library_id !== libraryId) return bad("library_id 不匹配", 409);
+      if (typeof body.id !== "string" || !SYNC_ID_RE.test(body.id)) return bad("id 不合法");
+      const existing = await KV.get("item:" + body.id, "json");
+      if (existing) await KV.delete("item:" + body.id);
+      const deleted_at = await recordTombstone(KV, body.id, body.deleted_at);
+      return json({ ok: true, id: body.id, library_id: libraryId, deleted_at });
+    }
+
+    // ---- 同步:字段级 LWW 元数据合并(标题/分组/总结/状态) ----
+    if (path === "/api/sync/patch" && request.method === "POST") {
+      let body;
+      try { body = await request.json(); } catch { return bad("请求体不是合法 JSON"); }
+      if (!isPlainObject(body)) return bad("请求体必须是对象");
+      if (typeof body.library_id !== "string" || !SYNC_ID_RE.test(body.library_id)) return bad("library_id 不合法");
+      const libraryId = await getLibraryId(KV);
+      if (!libraryId || body.library_id !== libraryId) return bad("library_id 不匹配", 409);
+      if (typeof body.id !== "string" || !SYNC_ID_RE.test(body.id)) return bad("id 不合法");
+      const existing = await KV.get("item:" + body.id, "json");
+      if (!existing) {
+        const tomb = await KV.get(TOMBSTONE_PREFIX + body.id, "json");
+        if (tomb) return json({ error: "云端条目已删除", deleted: true, deleted_at: tomb.deleted_at }, 410);
+        return bad("条目不存在", 404);
+      }
+      const nowTs = Date.now();
+      const inUpdatedAt = typeof body.updated_at === "number" && Number.isSafeInteger(body.updated_at) && body.updated_at > 0
+        ? body.updated_at : nowTs;
+      const prevUpdatedAt = existing.updated_at || existing.created_at || 0;
+      let changed = false;
+
+      if (body.title !== undefined) {
+        if (typeof body.title !== "string" || body.title.length > SYNC_MAX_TITLE) return bad("title 不合法");
+        if (inUpdatedAt >= prevUpdatedAt && body.title !== existing.title) {
+          existing.title = body.title;
+          changed = true;
+        }
+      }
+      if (body.group_name !== undefined || body.group_id !== undefined) {
+        const inGroupAt = typeof body.group_updated_at === "number" && Number.isSafeInteger(body.group_updated_at) && body.group_updated_at > 0
+          ? body.group_updated_at : inUpdatedAt;
+        const prevGroupAt = existing.group_updated_at || existing.updated_at || existing.created_at || 0;
+        if (inGroupAt >= prevGroupAt) {
+          const groupCheck = parseSyncGroupName(body.group_name, body.group_id || "default");
+          if (!groupCheck.ok) return bad(groupCheck.error);
+          const groupRes = await resolveSyncGroup(KV, groupCheck.value);
+          if (!groupRes.ok) return bad(groupRes.error);
+          if (existing.group_id !== groupRes.id || existing.group_updated_at !== inGroupAt) {
+            existing.group_id = groupRes.id;
+            existing.group_updated_at = inGroupAt;
+            changed = true;
+          }
+        }
+      }
+      if (body.summary !== undefined) {
+        if (typeof body.summary !== "string" || body.summary.length > SYNC_MAX_SUMMARY) return bad("summary 不合法");
+        const inSumAt = typeof body.summarized_at === "number" && Number.isSafeInteger(body.summarized_at) && body.summarized_at >= 0
+          ? body.summarized_at : nowTs;
+        const prevSumAt = existing.summarized_at || 0;
+        if (body.summary && (!existing.summary || inSumAt >= prevSumAt)) {
+          existing.summary = body.summary;
+          existing.summarized_at = inSumAt || nowTs;
+          changed = true;
+        }
+      }
+      if (body.status !== undefined) {
+        const nextStatus = body.status === "archived" ? "archived" : "pending";
+        if (inUpdatedAt >= prevUpdatedAt && existing.status !== nextStatus) {
+          existing.status = nextStatus;
+          if (body.archive !== undefined) existing.archive = typeof body.archive === "string" ? body.archive : null;
+          changed = true;
+        }
+      }
+      if (changed) {
+        existing.updated_at = Math.max(prevUpdatedAt, inUpdatedAt, existing.group_updated_at || 0, existing.summarized_at || 0);
+        await KV.put("item:" + existing.id, JSON.stringify(existing));
+      }
+      const resolveGroup = await groupResolver(KV);
+      return json({ ok: true, id: existing.id, library_id: libraryId, item: summarizeSnapshotItem(existing, resolveGroup) });
+    }
+
     // ---- 同步:上传条目(保留本地 ID/创建时间,按 group_name 映射分组) ----
     if (path === "/api/sync/items" && request.method === "POST") {
       let body;
@@ -313,6 +514,7 @@ export default {
       };
       if (item.kind !== undefined) record.kind = item.kind;
       await KV.put("item:" + record.id, JSON.stringify(record));
+      if (await KV.get(TOMBSTONE_PREFIX + record.id)) await KV.delete(TOMBSTONE_PREFIX + record.id);
       return json({
         ok: true,
         id: record.id,
@@ -327,7 +529,11 @@ export default {
       try {
         const body = request.method === "POST" ? await request.json() : {};
         const result = await collection(KV, request.method, path, body || {}, url.searchParams);
-        if (result !== undefined) return json(result);
+        if (result !== undefined) {
+          const mDel = request.method === "DELETE" && path.match(/^\/api\/item\/([a-f0-9]{32})$/);
+          if (mDel) await recordTombstone(KV, mDel[1]);
+          return json(result);
+        }
       } catch (error) {
         if (error instanceof LibraryError) return bad(error.message, error.status);
         if (error instanceof SyntaxError) return bad("请求体不是合法 JSON");
@@ -348,6 +554,7 @@ export default {
         const summary = await callLLM(settings, SUMMARY_PROMPT, `标题:${it.title}\n\n${it.content}`, requestFetch);
         it.summary = summary;
         it.summarized_at = Date.now();
+        it.updated_at = Math.max(it.updated_at || 0, it.summarized_at);
         await KV.put("item:" + id, JSON.stringify(it));
         return json({ summary });
       } catch (e) {

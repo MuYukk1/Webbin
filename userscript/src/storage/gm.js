@@ -31,9 +31,13 @@ export function createGMStore(gm) {
         throw error;
       }
     },
-    async list({prefix}) {
-      const keys = gm.keys().filter(k => k.startsWith(NS + prefix)).map(k => ({name:k.slice(NS.length)}));
-      return {keys, list_complete:true};
+    async list({prefix, cursor, limit}) {
+      const keys = gm.keys().filter(k => k.startsWith(NS + prefix) && (!cursor || k > NS + cursor));
+      if (limit) keys.sort();
+      const page = limit ? keys.slice(0, limit) : keys;
+      const complete = page.length === keys.length;
+      return {keys:page.map(k => ({name:k.slice(NS.length)})), list_complete:complete,
+        cursor:complete ? "" : page[page.length - 1].slice(NS.length)};
     },
     async importLibrary(backup) {
       validateBackup(backup);
@@ -63,7 +67,8 @@ export function requestGM(endpoint, token, path, body) {
         if (r.finalUrl && new URL(r.finalUrl).origin !== endpoint) return reject(new Error("上传地址发生跳转"));
         let data;
         try { data = JSON.parse(r.responseText); } catch { data = {}; }
-        resolve({status:r.status, data});
+        const retryAfter = /^retry-after:\s*([^\r\n]+)/im.exec(r.responseHeaders || "")?.[1];
+        resolve({status:r.status, data, retryAfter});
       },
       onabort: () => reject(new Error("上传已取消")),
       ontimeout: () => reject(new Error("连接超时")),

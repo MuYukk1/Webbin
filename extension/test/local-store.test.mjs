@@ -51,24 +51,29 @@ test("错误的条目使整份备份被拒绝，已保存资料保持原样", as
   assert.deepEqual(await store.exportLibrary(), before);
 });
 
-test("v0.9.5 本地库升级按需建索引，不重写原始正文，并保留新增上传任务",async()=>{
+test("v0.9.5 本地库升级按需建索引，不重写原始正文，连接后新收藏自动入账号队列",async()=>{
   const databaseName=crypto.randomUUID();
   const db=createLocalStore({databaseName});
   const initial=JSON.stringify(item(1));
   await db.put("item:"+id(1), initial);
   const options={schedule:()=>{}};
-  const transport=async()=>({status:200,data:{version:1,library_id:"e".repeat(32)}});
+  const transport=async(ep,tk,path)=>path.includes("/sync/snapshot")
+    ? {status:200,data:{library_id:"e".repeat(32),server_time:Date.now(),groups:[],items:[],deleted:[]}}
+    : {status:200,data:{version:1,library_id:"e".repeat(32)}};
   const lib=createLibrary(db,transport,options);
   assert.equal((await lib.info()).count,1);
   assert.equal(await db.get("item:"+id(1)),initial);
   assert.equal((await db.get("meta:"+id(1),"json")).has_content,true);
   await lib.action("configure",{endpoint:"https://example.com",token:"synthetic"});
-  await lib.action("auto",{enabled:true});
   const saved=await lib.api("POST","/api/save",{...item(2),kind:"comments"});
+  assert.equal(saved.origin,"account");
   const reloaded=createLibrary(createLocalStore({databaseName}),transport,options);
-  assert.equal((await reloaded.info()).pending,1);
+  const info=await reloaded.info();
+  assert.equal(info.pending,1);
+  assert.equal(info.localCount,1);
+  assert.equal(info.accountCount,1);
   const data=await reloaded.backup();
-  assert.equal(data.items.find(x=>x.id===saved.id).kind,"comments");
+  assert.equal(data.items.find(x=>x.id===id(1)).title,"文章 1");
   assert.equal(JSON.stringify(data).includes("synthetic"),false);
   await reloaded.api("DELETE","/api/item/"+saved.id);
   assert.equal((await reloaded.info()).pending,0);
