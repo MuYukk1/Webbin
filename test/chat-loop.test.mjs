@@ -97,8 +97,9 @@ class El {
   cloneNode() { return new El(this.tagName); }
 }
 // ---- 测试夹具数据:3 条 9900 字资料,复刻事故现场(首轮截断 → 次轮读余量 → 超预算强制收尾) ----
-const META = ["a", "b", "c"].map((id, i) => ({
-  id, title: `Jev视频${i + 1} · 字幕`, url: `https://www.bilibili.com/video/BV${id}`,
+const IDS = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+const META = IDS.map((id, i) => ({
+  id, title: `Jev视频${i + 1} · 字幕`, url: `https://www.bilibili.com/video/BV${i + 1}`,
   site: "www.bilibili.com", type: "bilibili", group_id: "default", created_at: i + 1,
   has_content: true, summary: `第 ${i + 1} 个视频的摘要`,
 }));
@@ -128,6 +129,8 @@ function makeNet() {
       Promise.resolve().then(() => d.onload({ status, responseText: typeof obj === "string" ? obj : JSON.stringify(obj) }));
     const p = new URL(d.url).pathname;
     if (p.endsWith("/userscript.user.js")) { finish(200, "// ==UserScript==\n// @version 0.8.17\n// ==/UserScript=="); return { abort() {} }; }
+    if (p === "/api/sync/info") { finish(200, { version: 1, library_id: "a".repeat(32) }); return { abort() {} }; }
+    if (p === "/api/sync/snapshot") { finish(200, { library_id: "a".repeat(32), server_time: 100, items: META, groups: [], deleted: [] }); return { abort() {} }; }
     if (p === "/api/kb/metadata") { finish(200, { total: META.length, items: META, next_cursor: null }); return { abort() {} }; }
     if (p === "/api/groups") { finish(200, { groups: [] }); return { abort() {} }; }
     if (p === "/api/models") { finish(200, { models: ["m1"], current: "m1" }); return { abort() {} }; }
@@ -142,9 +145,9 @@ function makeNet() {
       api.chatCalls.push(body);
       const n = api.chatCalls.length;
       if (n === 1) {
-        finish(200, { choices: [{ message: { role: "assistant", content: "", tool_calls: [tc("t1", "a"), tc("t2", "b"), tc("t3", "c")] } }] });
+        finish(200, { choices: [{ message: { role: "assistant", content: "", tool_calls: [tc("t1", IDS[0]), tc("t2", IDS[1]), tc("t3", IDS[2])] } }] });
       } else if (n === 2) {
-        finish(200, { choices: [{ message: { role: "assistant", content: "", tool_calls: [tc("t4", "a", { cursor: 6000 }), tc("t5", "b", { cursor: 6000 }), tc("t6", "c", { cursor: 6000 })] } }] });
+        finish(200, { choices: [{ message: { role: "assistant", content: "", tool_calls: [tc("t4", IDS[0], { cursor: 6000 }), tc("t5", IDS[1], { cursor: 6000 }), tc("t6", IDS[2], { cursor: 6000 })] } }] });
       } else if (n === 3) {
         api.held = d; // 收尾请求扣住,由测试手动放行(可精确插入"关闭面板"等时序)
       } else {
@@ -163,7 +166,7 @@ function seedSession() {
     worker: "https://w.dev",
     token: "t",
     chat_session_v1: {
-      mode: "items", groups: [], itemIds: ["a", "b", "c"], messages: [],
+      mode: "items", groups: [], itemIds: IDS, messages: [],
       model: "", running: false, historyId: "", kbGroups: [], saved_at: Date.now(),
     },
   };
@@ -186,7 +189,7 @@ function boot(seed) {
   };
   const net = makeNet();
   const sandbox = {
-    console, setTimeout, clearTimeout, queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder,
+    console, setTimeout, clearTimeout, queueMicrotask, URL, URLSearchParams, TextEncoder, TextDecoder, crypto: globalThis.crypto,
     document,
     location: { href: "https://example.com/page", hostname: "example.com", pathname: "/page", search: "" },
     matchMedia: () => ({ matches: false }),
@@ -194,6 +197,8 @@ function boot(seed) {
     innerWidth: 1024, innerHeight: 768,
     GM_getValue: (k, d) => (gmStore.has(k) ? gmStore.get(k) : d),
     GM_setValue: (k, v) => gmStore.set(k, v === undefined ? v : JSON.parse(JSON.stringify(v))),
+    GM_deleteValue: (k) => gmStore.delete(k),
+    GM_listValues: () => [...gmStore.keys()],
     GM_registerMenuCommand: () => {},
     GM_addStyle: () => {},
     GM_info: { script: { version: "0.8.17-test" } },
@@ -255,7 +260,7 @@ function t(name, cond) { cond ? pass++ : fail++; console.log(cond ? "  ✓" : " 
   t("两轮读取状态行都在(首批已截断,共 6 行)",
     msgs.textContent.includes("已截断") && (msgs.textContent.match(/📄 读取/g) || []).length === 6);
   t("循环正常终止,没有第 4 次模型调用", net.api.chatCalls.length === 3);
-  t("条目接口只拉 6 次(摘要注入 3 + 首轮工具 3;次轮命中正文缓存)", net.api.counts.item === 6);
+  t("条目接口按需拉取且命中本地正文缓存(3 条各只拉 1 次)", net.api.counts.item === 3);
   const saved = gmStore.get("chat_session_v1");
   t("最终回答已落盘到本地会话", !!(saved && saved.messages.some((m) => m.role === "assistant" && m.content === ANSWER)));
 }

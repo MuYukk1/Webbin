@@ -56,13 +56,16 @@ export function createGMStore(gm) {
   return store;
 }
 
-export function requestGM(endpoint, token, path, body) {
-  return new Promise((resolve, reject) => {
-    GM_xmlhttpRequest({
-      method: body ? "POST" : "GET", url: endpoint + path,
+export function requestGM(endpoint, token, path, body, opts = {}) {
+  let handle = null;
+  let aborted = false;
+  const p = new Promise((resolve, reject) => {
+    const method = opts.method || (body !== undefined ? "POST" : "GET");
+    handle = GM_xmlhttpRequest({
+      method, url: endpoint + path,
       headers: {"content-type":"application/json","x-token":token},
-      anonymous: true, redirect: "error", timeout: 30000,
-      data: body ? JSON.stringify(body) : undefined,
+      anonymous: true, redirect: "error", timeout: opts.timeout || 30000,
+      data: body !== undefined ? JSON.stringify(body) : undefined,
       onload(r) {
         if (r.finalUrl && new URL(r.finalUrl).origin !== endpoint) return reject(new Error("上传地址发生跳转"));
         let data;
@@ -70,9 +73,13 @@ export function requestGM(endpoint, token, path, body) {
         const retryAfter = /^retry-after:\s*([^\r\n]+)/im.exec(r.responseHeaders || "")?.[1];
         resolve({status:r.status, data, retryAfter});
       },
-      onabort: () => reject(new Error("上传已取消")),
+      onabort: () => reject(new Error("已取消")),
       ontimeout: () => reject(new Error("连接超时")),
       onerror: () => reject(new Error("无法连接 Worker")),
     });
+    if (aborted) try { handle?.abort?.(); } catch {}
   });
+  p.abort = () => { aborted = true; try { handle?.abort?.(); } catch {} };
+  if (opts.onAbort) opts.onAbort(p.abort);
+  return p;
 }

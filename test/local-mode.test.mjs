@@ -79,3 +79,61 @@ test("video panel saves subtitles and nested comments separately without a Worke
   assert.match(items.find(r=>r.kind==="comments").content,/主楼[\s\S]+二楼/);
   assert.ok(!calls.some(path=>path.startsWith("/api/")));
 });
+
+test("legacy worker + token auto-connects unified UI, loads cloud AI settings, and disconnect does not auto-reconnect", async () => {
+  const storeBox = { init: { worker: "https://webbin.example.com", token: "legacy-tok" } };
+  const calls = [];
+  const makePage = () => {
+    const page = runScript({
+      storeBox, faithfulStore: true, innerWidth: 1080, innerHeight: 800,
+      href: "https://example.com/post", title: "测试页",
+    });
+    page.env.GM_xmlhttpRequest = (req) => {
+      const url = new URL(req.url);
+      calls.push(url.pathname);
+      const reply = (data) => queueMicrotask(() => req.onload({ status: 200, responseText: JSON.stringify(data) }));
+      if (url.pathname === "/api/sync/info") reply({ version: 1, library_id: "c".repeat(32) });
+      else if (url.pathname === "/api/sync/snapshot") reply({ library_id: "c".repeat(32), server_time: 1, items: [], groups: [], deleted: [] });
+      else if (url.pathname === "/api/settings") reply({ api_base: "https://api.example.com/v1", model: "deepseek-test", api_key_masked: "sk-***abcd", configured: true });
+      else reply({});
+      return { abort() {} };
+    };
+    return page;
+  };
+
+  const p1 = makePage();
+  p1.menus[0][1]();
+  click(tabButton(p1.docEl, "设置"));
+  await settle();
+  assert.doesNotMatch(p1.docEl.textContent, /切换到本地收集箱|原云端模式/);
+  assert.match(p1.docEl.textContent, /已连云端/);
+  assert.ok(calls.includes("/api/sync/info"));
+
+  // 展开 AI 模型折叠区，验证云端 LLM 配置可回显
+  const aiDetails = findAll(p1.docEl, el => el.tagName === "DETAILS" && el.textContent.includes("AI 模型"))[0];
+  assert.ok(aiDetails);
+  aiDetails.open = true;
+  aiDetails.fire("toggle");
+  await settle();
+  assert.ok(calls.includes("/api/settings"));
+  assert.match(aiDetails.textContent, /deepseek-test/);
+
+  // 主动断开连接后，清理旧 worker/token 且下次打开不再自动重连
+  const [storage] = findAll(p1.docEl, el => el.className === "wi-storage-panel");
+  storage.open = true;
+  storage.fire("toggle");
+  await settle();
+  click(byText(storage, "断开连接", "BUTTON"));
+  click(byText(storage, "确认断开", "BUTTON"));
+  await settle();
+  assert.equal(storeBox.raw.worker, undefined);
+  assert.equal(storeBox.raw.token, undefined);
+
+  calls.length = 0;
+  const p2 = makePage();
+  p2.menus[0][1]();
+  click(tabButton(p2.docEl, "设置"));
+  await settle();
+  assert.deepEqual(calls, []);
+  assert.match(p2.docEl.textContent, /仅本机/);
+});

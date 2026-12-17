@@ -415,6 +415,18 @@
   font-weight: 500;
 }
 
+[data-wi-ui] .wi-ai-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 480px) {
+  [data-wi-ui] .wi-ai-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (pointer: coarse) {
   [data-wi-ui] .wi-local-row .wi-btn {
     min-height: 44px;

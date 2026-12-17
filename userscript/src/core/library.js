@@ -268,13 +268,14 @@ export function createLibrary(store, transport, options = {}) {
     return data;
   }
 
-  async function api(method, path, body = {}) {
+  async function api(method, path, body = {}, opts = {}) {
     const url = new URL(path, "https://webbin.local");
     const p = url.pathname;
     const params = url.searchParams;
-    if (p === "/api/settings" && method === "GET") return {};
-
     const cfg = await uploads.config();
+    if (p === "/api/settings" && method === "GET" && (!cfg?.endpoint || !cfg?.token)) {
+      return { api_base: "", model: "", api_key_masked: "", configured: false };
+    }
 
     // ---- 保存：未连云端入「仅本机」，已连云端直接入「当前账号」并自动同步 ----
     if (p === "/api/save" && method === "POST") {
@@ -498,7 +499,56 @@ export function createLibrary(store, transport, options = {}) {
       return { total: sorted.length, items: page, next_cursor: next < sorted.length ? String(next) : null };
     }
 
-    throw new Error("本地脚本未配置 AI 服务，请使用扩展的 AI 设置或原云端模式。");
+    if (["/api/settings", "/api/models", "/api/chat", "/api/summarize"].includes(p)) {
+      if (!cfg?.endpoint || !cfg?.token) {
+        throw new Error("请先在「设置 → 存储与同步」连接 Cloudflare 账号后使用云端 AI 功能。");
+      }
+      if (p === "/api/summarize" && method === "POST") {
+        const id = body?.id;
+        const acctMeta = id ? await store.get(acctMetaKey(cfg.library, id), "json") : null;
+        if (!acctMeta) {
+          const localExists = id && await store.get("item:" + id);
+          if (localExists) throw new Error("仅本机收藏需要先移入云端账号后才能使用云端 AI 总结。");
+          throw new Error("条目不存在");
+        }
+        const pendingOp = await store.get(acctOpKey(cfg.library, id), "json");
+        if (pendingOp?.op === "create") {
+          throw new Error("该条收藏正在同步到云端，请稍后再试。");
+        }
+      }
+      const res = await transport(
+        cfg.endpoint,
+        cfg.token,
+        p,
+        method === "POST" ? (body || {}) : undefined,
+        { method, timeout: opts?.timeout || 120000, onAbort: opts?.onAbort },
+      );
+      const data = res?.data && typeof res.data === "object" ? res.data : {};
+      if (res.status >= 400 || data.error) {
+        const err = data.error;
+        const msg = typeof err === "string"
+          ? err
+          : (err && (err.message || err.code)) || `HTTP ${res.status}`;
+        throw new Error(String(msg).slice(0, 300));
+      }
+      if (p === "/api/summarize" && method === "POST" && body?.id && typeof data.summary === "string") {
+        const id = body.id;
+        const meta = await store.get(acctMetaKey(cfg.library, id), "json");
+        if (meta) {
+          const ts = now();
+          const nextMeta = { ...meta, summary: data.summary, summarized_at: ts, updated_at: Math.max(meta.updated_at || 0, ts) };
+          const entries = [[acctMetaKey(cfg.library, id), JSON.stringify(nextMeta)]];
+          const cachedBody = await store.get(acctBodyKey(cfg.library, id), "json");
+          if (cachedBody) {
+            entries.push([acctBodyKey(cfg.library, id), JSON.stringify({ ...cachedBody, summary: data.summary, summarized_at: ts, updated_at: nextMeta.updated_at })]);
+          }
+          await store.batch(entries);
+        }
+      }
+      return data;
+    }
+
+    throw new Error("不支持的接口：" + p);
   }
 
   return {

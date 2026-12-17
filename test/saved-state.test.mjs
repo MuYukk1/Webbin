@@ -1,53 +1,95 @@
-// 驱动真实面板,覆盖关闭后的监听器释放、跨 Worker 隔离和缓存失败反馈。
+// 驱动真实面板,覆盖关闭后的监听器释放、旧 Worker 自动复用迁移、账号切换隔离与刷新容错。
 import assert from "node:assert/strict";
 import { runScript, findAll, byText, tabButton, scrollBodyOf, click, settle } from "./button-pos.domstub.mjs";
 
 const A = "https://a.example.com";
 const B = "https://b.example.com";
+const LIB_A = "a".repeat(32);
+const LIB_B = "b".repeat(32);
 const defaultGroup = { id: "default", name: "默认", builtin: true };
-const item = (id) => ({ id, title: `资料 ${id}`, url: `https://example.com/${id}`, site: "example.com", group_id: "default", created_at: 1 });
+const item = (id, extra = {}) => ({
+  id: id.padEnd(32, "0").slice(0, 32),
+  title: `资料 ${id}`,
+  url: `https://example.com/${id}`,
+  site: "example.com",
+  type: "web",
+  group_id: "default",
+  created_at: 1,
+  updated_at: 1,
+  has_content: true,
+  ...extra,
+});
 let checks = 0;
 function check(name, result) { assert.ok(result, name); checks++; console.log("  ✓ " + name); }
 
-function setup(init = {}) {
+function setup(init = {}, opts = {}) {
   const script = runScript({
     innerWidth: 1280, innerHeight: 800,
     href: "https://www.bilibili.com/bangumi/play/ep1", title: "测试链接",
     storeBox: { init: { worker: A, token: "test", ...init } },
   });
   const requests = [];
+  const snapshots = opts.snapshots || {
+    [A]: { library_id: LIB_A, server_time: 10, items: [item("a1")], groups: [defaultGroup, { id: "ga", name: "A 分组" }], deleted: [] },
+    [B]: { library_id: LIB_B, server_time: 10, items: [item("b1")], groups: [defaultGroup, { id: "gb", name: "B 分组" }], deleted: [] },
+  };
+  let failSnapshotFor = opts.failSnapshotFor || null;
+
   script.env.GM_xmlhttpRequest = (request) => {
     const url = new URL(request.url);
     const entry = {
       worker: url.origin, path: url.pathname, request,
-      reply: (body) => request.onload({ status: 200, responseText: JSON.stringify(body) }),
+      reply: (body, status = 200) => request.onload({ status, responseText: JSON.stringify(body) }),
     };
     requests.push(entry);
-    if (url.pathname === "/api/settings") queueMicrotask(() => entry.reply({}));
-    if (url.pathname === "/userscript.user.js") queueMicrotask(() => entry.reply({}));
-    if (url.pathname === "/api/save") {
-      queueMicrotask(() => entry.reply({ ...item(url.origin === B ? "saved-b" : "saved-a"), ...JSON.parse(request.data) }));
-    }
+    if (opts.holdSnapshot && url.pathname === "/api/sync/snapshot") return { abort() {} };
+    queueMicrotask(() => {
+      if (url.pathname === "/api/sync/info") {
+        const lib = url.origin === B ? LIB_B : LIB_A;
+        return entry.reply({ version: 1, library_id: lib });
+      }
+      if (url.pathname === "/api/sync/snapshot") {
+        if (failSnapshotFor === url.origin) return request.onerror();
+        return entry.reply(snapshots[url.origin] || { library_id: LIB_A, server_time: 10, items: [], groups: [], deleted: [] });
+      }
+      if (url.pathname === "/api/sync/items") {
+        const body = JSON.parse(request.data || "{}");
+        return entry.reply({ ok: true, id: body.item?.id, group_id: body.item?.group_id || "default" });
+      }
+      if (url.pathname === "/api/settings") return entry.reply({ api_base: "https://api.example.com/v1", model: "demo-model", api_key_masked: "sk-***1234", configured: true });
+      if (url.pathname.startsWith("/api/item/")) return entry.reply({ ...item("body"), content: "正文" });
+      return entry.reply({});
+    });
     return { abort() {} };
   };
-  // 同步完成关闭动画,避免测试时依赖浏览器绘制与真实计时器。
   script.env.setTimeout = (fn) => { fn(); return 0; };
+  let promptQueue = [];
+  script.env.window.prompt = () => promptQueue.shift();
+  script.env.window.confirm = () => true;
   const toggle = script.menus.find(([name]) => name === "打开收集箱")[1];
   const body = () => scrollBodyOf(script.docEl);
   const selects = () => findAll(body(), (e) => e.tagName === "SELECT");
-  const switchWorker = (worker) => {
+  const switchAccount = async (worker, token = "tok") => {
+    promptQueue = [worker, token];
     click(tabButton(script.docEl, "设置"));
-    const input = findAll(body(), (e) => e.tagName === "INPUT" && e.placeholder === "https://webbin.xxx.workers.dev")[0];
-    assert.ok(input, "设置页 Worker 输入框存在");
-    input.value = worker;
-    click(byText(body(), "保存连接信息", "BUTTON"));
+    await settle();
+    const [storage] = findAll(body(), (e) => e.className === "wi-storage-panel");
+    if (!storage.open) { storage.open = true; storage.fire("toggle"); }
+    await settle();
+    const btn = byText(storage, "更换账号", "BUTTON") || byText(storage, "配置 Cloudflare", "BUTTON");
+    assert.ok(btn, "设置页账号配置按钮存在");
+    click(btn);
+    await settle();
   };
-  return { script, requests, toggle, body, selects, switchWorker };
+  return {
+    script, requests, toggle, body, selects, switchAccount, snapshots,
+    setFailSnapshot(origin) { failSnapshotFor = origin; },
+  };
 }
 
-console.log("分组监听器生命周期与初次选择");
+console.log("分组监听器生命周期与旧 Worker 自动复用");
 {
-  const app = setup({ save_group_id: "ga" });
+  const app = setup({ save_group_id: "ga" }, { holdSnapshot: true });
   const retired = [];
   for (let i = 0; i < 3; i++) {
     app.toggle();
@@ -62,7 +104,10 @@ console.log("分组监听器生命周期与初次选择");
   }
   app.toggle();
   check("加载期间不覆盖记忆的自定义分组", app.script.store.save_group_id === "ga");
-  app.requests.find((r) => r.path === "/api/groups").reply({ groups: [defaultGroup, { id: "ga", name: "A 分组" }] });
+  await settle();
+  const snapReqs = app.requests.filter((r) => r.path === "/api/sync/snapshot");
+  check("自动复用旧 Worker 地址并拉取同步快照", snapReqs.length >= 1 && snapReqs[0].worker === A);
+  for (const r of snapReqs) r.reply(app.snapshots[A]);
   await settle();
   check("关闭面板的选择器不再收到分组更新", retired.length === 6 && retired.every((getUpdates) => getUpdates() === 0));
   check("重开面板后两个选择器都恢复记忆分组", app.selects().length === 2 && app.selects().every((s) => s.value === "ga"));
@@ -71,66 +116,68 @@ console.log("分组监听器生命周期与初次选择");
   check("有效面板的两个选择器同步且持久化选择", app.selects().every((s) => s.value === "default") && app.script.store.save_group_id === "default");
 }
 {
-  const app = setup({ save_group_id: "deleted" });
+  const app = setup({ save_group_id: "deleted" }, {
+    snapshots: { [A]: { library_id: LIB_A, server_time: 10, items: [], groups: [defaultGroup], deleted: [] } },
+  });
   app.toggle();
-  app.requests.find((r) => r.path === "/api/groups").reply({ groups: [defaultGroup] });
   await settle();
   check("失效记忆分组通过统一设置逻辑落盘为默认", app.script.store.save_group_id === "default" && app.selects().every((s) => s.value === "default"));
 }
 
-console.log("Worker 切换和迟到响应");
+console.log("账号切换隔离与缓存清理");
 {
-  const app = setup({ saved_items_cache_v1: { worker: A, items: [item("cached-a")] } });
+  const app = setup();
   app.toggle();
-  click(tabButton(app.script.docEl, "已保存"));
-  const oldItems = app.requests.find((r) => r.path === "/api/items" && r.worker === A);
-  const oldGroups = app.requests.find((r) => r.path === "/api/groups" && r.worker === A);
-  check("A 连接立即显示自己的缓存", app.body().textContent.includes("资料 cached-a"));
-  app.switchWorker(B);
-  check("切换连接立即清空内存对应的持久缓存", app.script.store.saved_items_cache_v1.worker === B && app.script.store.saved_items_cache_v1.items === null);
-  click(tabButton(app.script.docEl, "已保存"));
-  check("B 连接首帧不显示 A 缓存", !app.body().textContent.includes("资料 cached-a"));
-  const bGroups = app.requests.find((r) => r.path === "/api/groups" && r.worker === B);
-  bGroups.reply({ groups: [defaultGroup, { id: "gb", name: "B 分组" }] });
-  app.requests.find((r) => r.path === "/api/items" && r.worker === B).reply({ items: [item("b")] });
   await settle();
-  oldGroups.reply({ groups: [defaultGroup, { id: "ga", name: "A 分组" }] });
+  click(tabButton(app.script.docEl, "已保存"));
   await settle();
+  check("旧 Worker 自动接入后直接展示 A 账号云端资料", app.body().textContent.includes("资料 a1"));
+  check("不再出现旧版切换收集箱入口", !app.body().textContent.includes("切换到本地收集箱"));
+
+  await app.switchAccount(B);
+  click(tabButton(app.script.docEl, "已保存"));
+  await settle();
+  check("切换到 B 账号后立即清除 A 账号缓存并显示 B 资料", !app.body().textContent.includes("资料 a1") && app.body().textContent.includes("资料 b1"));
+
   click(tabButton(app.script.docEl, "当前页"));
-  check("旧分组响应不会覆盖 B 分组缓存", app.selects().every((s) => s.children.some((o) => o.value === "gb") && !s.children.some((o) => o.value === "ga")));
-  click(byText(app.body(), "保存到收集箱", "BUTTON"));
   await settle();
-  const bCache = app.script.store.saved_items_cache_v1;
-  check("B 新保存只合并到 B 缓存", bCache.worker === B && bCache.items.some((x) => x.id === "saved-b") && !bCache.items.some((x) => x.id === "cached-a"));
-  app.switchWorker(A);
+  check("B 账号分组不会混入 A 分组", app.selects().every((s) => s.children.some((o) => o.value === "gb") && !s.children.some((o) => o.value === "ga")));
+
+  await app.switchAccount(A);
   click(tabButton(app.script.docEl, "已保存"));
-  oldItems.reply({ items: [item("late-a")] });
   await settle();
-  check("A→B→A 后旧 A 请求也不能写回缓存", app.script.store.saved_items_cache_v1.items === null && !app.body().textContent.includes("资料 late-a"));
-  app.requests.filter((r) => r.path === "/api/items" && r.worker === A).at(-1).reply({ items: [item("fresh-a")] });
-  await settle();
-  check("切回 A 只接收新请求且不混入 B 的本地暂存", app.script.store.saved_items_cache_v1.items.length === 1 && app.script.store.saved_items_cache_v1.items[0].id === "fresh-a");
+  check("切回 A 账号后只显示 A 账号资料且不混入 B 资料", app.body().textContent.includes("资料 a1") && !app.body().textContent.includes("资料 b1"));
 }
 
-console.log("缓存刷新反馈与分组筛选恢复");
+console.log("离线容错与手动刷新恢复");
 {
-  const app = setup({
-    saved_list_group_v1: "ga",
-    saved_items_cache_v1: { worker: A, items: [{ ...item("cached-a"), group_id: "ga" }] },
+  const app = setup({ saved_list_group_v1: "ga" }, {
+    snapshots: {
+      [A]: {
+        library_id: LIB_A,
+        server_time: 10,
+        items: [item("c0de1", { group_id: "ga", title: "资料 cacheda" })],
+        groups: [defaultGroup, { id: "ga", name: "A 分组" }],
+        deleted: [],
+      },
+    },
   });
   app.toggle();
+  await settle();
   click(tabButton(app.script.docEl, "已保存"));
-  check("后台刷新期间标明本地缓存", app.body().textContent.includes("已显示本地缓存"));
-  app.requests.find((r) => r.path === "/api/groups").reply({ groups: [defaultGroup, { id: "ga", name: "A 分组" }] });
   await settle();
-  check("分组迟到时仍恢复上次的列表筛选", app.selects()[0].value === "ga" && app.script.store.saved_list_group_v1 === "ga");
-  app.requests.find((r) => r.path === "/api/items").request.onerror();
-  await settle();
-  check("自动刷新失败时保留资料并明确显示缓存状态", app.body().textContent.includes("资料 cached-a") && app.body().textContent.includes("刷新失败,当前显示本地缓存"));
+  check("首次拉取后恢复记忆的列表分组筛选", app.selects()[0].value === "ga" && app.body().textContent.includes("资料 cacheda"));
+
+  app.setFailSnapshot(A);
   click(byText(app.body(), "刷新", "BUTTON"));
-  app.requests.filter((r) => r.path === "/api/items").at(-1).reply({ items: [{ ...item("fresh"), group_id: "ga" }] });
   await settle();
-  check("重试成功后清除旧错误并显示新结果", app.body().textContent.includes("资料 fresh") && app.body().textContent.includes("已更新") && !app.body().textContent.includes("刷新失败"));
+  check("网络异常刷新失败时保留已缓存的账号资料", app.body().textContent.includes("资料 cacheda"));
+
+  app.setFailSnapshot(null);
+  app.snapshots[A].items = [item("f00d1", { group_id: "ga", title: "资料 fresha" })];
+  click(byText(app.body(), "刷新", "BUTTON"));
+  await settle();
+  check("恢复网络后手动刷新拿到最新资料", app.body().textContent.includes("资料 fresha"));
 }
 
 console.log(`\n${checks} passed, 0 failed`);

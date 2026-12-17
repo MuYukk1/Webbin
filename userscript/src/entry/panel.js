@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.10.0
+// @version      0.10.1
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -435,7 +435,7 @@
   function initializePanel() {
     if (initialized) return;
     const {worker, token} = $storage.get();
-    if (!localMode && GM_getValue("prefer_local_v1", !(worker && token))) {
+    if (!localMode) {
       library = getRuntime().openScriptLibrary();
       GM_addStyle(getRuntime().localCss);
     }
@@ -1551,34 +1551,13 @@
   }
 
   function initVersionFooter(el) {
-    if (library) {
-      el.replaceChildren(`Webbin 本地版 v${SCRIPT_VERSION} · 资料保存在此浏览器`);
+    if (localMode) {
+      el.replaceChildren(`Webbin 浏览器扩展 v${SCRIPT_VERSION}`);
       el.style.setProperty("color", C.sub);
       return;
     }
-    if (versionCache && Date.now() - versionCache.at < 10 * 60 * 1000) {
-      renderVersionFooter(el, versionCache);
-      return;
-    }
-    const url = updateUrl();
-    if (!url) {
-      versionCache = { at: Date.now(), mode: "noworker" };
-      renderVersionFooter(el, versionCache);
-      return;
-    }
-    el.textContent = `Webbin v${SCRIPT_VERSION} · 检查更新中…`;
-    gmRequest(url)
-      .then((r) => {
-        const m = (r.responseText || "").match(/@version\s+([0-9][0-9.]*)/);
-        if (!m) throw new Error("bad version");
-        versionCache = {
-          at: Date.now(),
-          latest: m[1],
-          mode: cmpVersion(m[1], SCRIPT_VERSION) > 0 ? "old" : "latest",
-        };
-      })
-      .catch(() => { versionCache = { at: Date.now(), mode: "error" }; })
-      .then(() => { if (el.isConnected) renderVersionFooter(el, versionCache); });
+    el.replaceChildren(`Webbin v${SCRIPT_VERSION}`);
+    el.style.setProperty("color", C.sub);
   }
 
   function togglePanel() {
@@ -1671,10 +1650,6 @@
         "font-weight": "700", "font-size": "12px", "box-shadow": C.pillShadow, "flex-shrink": "0",
       }, "W"),
       h("span", { "font-weight": "700", "font-size": "14px", "letter-spacing": "-0.01em", color: C.text, "white-space": "nowrap" }, "Webbin"),
-      library ? h("span", {
-        "font-size": "10.5px", "font-weight": "600", padding: "1px 7px", "border-radius": "9999px",
-        background: C.bg2, border: `1px solid ${C.border}`, color: C.sub, "white-space": "nowrap",
-      }, "本地") : null,
     );
     const tabs = mkTrack();
     const header = h("div", {
@@ -3447,13 +3422,186 @@
 
   // ---- Tab: 设置 ----
 
-  function switchLibrary(useLocal) {
-    const note = useLocal
-      ? "切换到本地收集箱并刷新页面？原云端资料仍保留。请在本地设置中单独连接上传，历史资料不会自动迁移。"
-      : "切换到原 Worker 收集箱？本地收藏仍保留，当前页将刷新。";
-    if (!window.confirm(note)) return;
-    GM_setValue("prefer_local_v1", useLocal);
-    location.reload();
+  function buildCloudAiSection(onConnectedRef) {
+    const meta = h("span", {}, "云端配置");
+    meta.className = "wi-sp-meta";
+    const summaryEl = h("summary", {}, h("span", {}, "AI 模型"), meta);
+    const bodyEl = h("div");
+    bodyEl.className = "wi-sp-card";
+    const details = h("details", {}, summaryEl, bodyEl);
+
+    let mounted = false;
+    let connected = false;
+
+    const field = (labelText, input) =>
+      h("div", { "min-width": "0" },
+        h("div", { "font-size": "11.5px", "font-weight": "500", color: C.sub, "margin-bottom": "5px" }, labelText), input);
+    const noAutofill = (input, kind) => {
+      input.setAttribute("autocomplete", kind || "off");
+      input.setAttribute("name", "wi-" + Math.random().toString(36).slice(2, 8));
+      return input;
+    };
+    const withEye = (input) => {
+      const wrap = h("div", { position: "relative", display: "block" }, input);
+      input.style.setProperty("padding-right", "34px");
+      const eye = h("button", {
+        position: "absolute", right: "8px", top: "50%", transform: "translateY(-50%)",
+        cursor: "pointer", "font-size": "14px", "user-select": "none",
+        "line-height": "1", "z-index": "1", opacity: "0.75", color: C.sub,
+        background: "transparent", border: "none", padding: "6px",
+      }, svgIcon("eye"));
+      eye.type = "button";
+      eye.title = "显示/隐藏";
+      eye.setAttribute("aria-label", "显示/隐藏密码");
+      eye.setAttribute("aria-pressed", "false");
+      eye.addEventListener("click", () => {
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        eye.replaceChildren(svgIcon(show ? "eyeOff" : "eye"));
+        eye.setAttribute("aria-pressed", String(show));
+        eye.style.opacity = show ? "1" : "0.75";
+      });
+      wrap.append(eye);
+      return wrap;
+    };
+
+    const apiBaseInput = noAutofill(mkInput("", "https://api.deepseek.com/v1"));
+    const apiKeyInput = noAutofill(mkInput("", "留空/保持掩码则不修改"), "new-password");
+    apiKeyInput.type = "password";
+    const modelSelect = h("select", {
+      width: "100%", padding: "8px 28px 8px 11px", "border-radius": "10px",
+      border: `1px solid ${C.border}`, background: C.bg2, color: C.text, "font-size": "12.5px",
+    }, h("option", { value: "" }, "点击下方「刷新模型列表」拉取"));
+    modelSelect.className = "wi-select-pill";
+    const modelInput = noAutofill(mkInput("", "下拉没有时，手动输入模型名"));
+    modelSelect.addEventListener("change", () => { if (modelSelect.value) modelInput.value = modelSelect.value; });
+
+    function applySettings(s) {
+      apiBaseInput.value = s.api_base || "";
+      modelInput.value = s.model || "";
+      apiKeyInput.value = "";
+      if (s.api_key_masked) apiKeyInput.placeholder = `当前: ${s.api_key_masked}(不改则保留)`;
+      if (s.model) meta.textContent = s.model;
+      else meta.textContent = connected ? "未配置" : "需连接云端";
+    }
+    function cacheSettings(s) {
+      try { GM_setValue("settings_cache", { api_base: s.api_base || "", model: s.model || "", api_key_masked: s.api_key_masked || "" }); } catch {}
+    }
+
+    const doRefreshModels = (silentFail) =>
+      gmFetch("POST", "/api/models", {})
+        .then(({ models, current }) => {
+          modelSelect.replaceChildren(h("option", { value: "" }, `共 ${models.length} 个模型`));
+          for (const m of models) modelSelect.append(h("option", { value: m }, m));
+          if (current && models.includes(current)) modelSelect.value = current;
+          if (current) modelInput.value = current;
+          try {
+            GM_setValue("models_cache", models);
+            GM_setValue("models_cache_at", Date.now());
+          } catch {}
+          return models.length;
+        })
+        .catch((e) => { if (!silentFail) toast(e.message, true); throw e; });
+
+    const saveCfg = mkBtn("保存 LLM 配置到云端", undefined, true, () => {
+      saveCfg.disabled = true;
+      saveCfg.textContent = "保存中…";
+      gmFetch("POST", "/api/settings", {
+        api_base: apiBaseInput.value.trim(),
+        api_key: apiKeyInput.value.trim(),
+        model: modelInput.value.trim(),
+      })
+        .then((s) => {
+          apiKeyInput.value = "";
+          apiKeyInput.placeholder = s.api_key_masked ? `当前: ${s.api_key_masked}` : "";
+          const next = { api_base: apiBaseInput.value.trim(), model: modelInput.value.trim(), api_key_masked: s.api_key_masked || "" };
+          cacheSettings(next);
+          if (next.model) meta.textContent = next.model;
+          toast("LLM 配置已保存 ✓");
+          return doRefreshModels(true)
+            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
+            .catch(() => toast("模型列表拉取失败，可手动刷新", true));
+        })
+        .catch((e) => toast(e.message, true))
+        .finally(() => {
+          saveCfg.disabled = false;
+          saveCfg.textContent = "保存 LLM 配置到云端";
+        });
+    });
+
+    const refreshModels = mkBtn("刷新模型列表", () => {
+      refreshModels.disabled = true;
+      refreshModels.textContent = "拉取中…";
+      doRefreshModels(false)
+        .then((n) => toast(`已拉取 ${n} 个模型 ✓`))
+        .catch(() => {})
+        .finally(() => {
+          refreshModels.disabled = false;
+          refreshModels.textContent = "刷新模型列表";
+        });
+    });
+
+    const loadCfg = mkBtn("读取云端配置", () => {
+      loadCfg.disabled = true;
+      loadCfg.textContent = "读取中…";
+      gmFetch("GET", "/api/settings")
+        .then((s) => {
+          applySettings(s);
+          cacheSettings(s);
+          toast("已读取云端配置 ✓");
+          return doRefreshModels(true)
+            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
+            .catch(() => toast("模型列表拉取失败，可点「刷新模型列表」重试", true));
+        })
+        .catch((e) => toast(e.message, true))
+        .finally(() => {
+          loadCfg.disabled = false;
+          loadCfg.textContent = "读取云端配置";
+        });
+    });
+
+    function renderBody() {
+      bodyEl.replaceChildren();
+      if (!connected) {
+        const note = h("p", {}, "在上方「存储与同步」连接 Cloudflare 账号后，可配置云端 AI 模型，用于总结与知识库对话。");
+        note.className = "wi-sp-note";
+        bodyEl.append(note);
+        meta.textContent = "需连接云端";
+        return;
+      }
+      const grid1 = h("div", {}, field("LLM API Base", apiBaseInput), field("API Key", withEye(apiKeyInput)));
+      grid1.className = "wi-ai-grid";
+      const grid2 = h("div", { "margin-top": "10px" }, field("模型列表选择", modelSelect), field("或手动输入模型名", modelInput));
+      grid2.className = "wi-ai-grid";
+      const desc = h("p", { "margin-bottom": "10px" }, "OpenAI 兼容接口 · 密钥安全存放于你的 Cloudflare Worker KV，前端仅回显掩码。");
+      desc.className = "wi-sp-note";
+      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveCfg, refreshModels, loadCfg);
+      bodyEl.append(desc, grid1, grid2, actions);
+      const sCache = GM_getValue("settings_cache", null);
+      if (sCache) applySettings(sCache);
+      gmFetch("GET", "/api/settings")
+        .then((s) => { applySettings(s); cacheSettings(s); })
+        .catch(() => {});
+    }
+
+    function updateConnected(isConn) {
+      connected = Boolean(isConn);
+      if (!connected) {
+        meta.textContent = "需连接云端";
+      } else {
+        const sCache = GM_getValue("settings_cache", null);
+        meta.textContent = sCache?.model || "已连接";
+      }
+      if (mounted) renderBody();
+    }
+
+    details.addEventListener("toggle", () => {
+      if (!details.open) return;
+      mounted = true;
+      renderBody();
+    });
+    if (onConnectedRef) onConnectedRef(updateConnected);
+    return { element: details, updateConnected };
   }
 
   function buildLocalSettings(body, positions) {
@@ -3482,7 +3630,7 @@
       return volumes.length === 1 ? "已生成收藏备份。" : `已生成 ${volumes.length} 卷，请核对下载数量，恢复时逐卷导入。`;
     }, "正在导出…"));
     const importButton = mkBtn("从备份导入", () => file.click());
-    exportButton.classList.add("wi-local-primary");
+    exportButton.className = (exportButton.className ? exportButton.className + " " : "") + "wi-local-primary";
     const aiButton = localMode && mkBtn("打开 AI 设置", () => localMode.openSettings().catch((error) => toast(error.message, true)));
 
     async function handleBackup(action, pending) {
@@ -3511,13 +3659,24 @@
 
     const backupActions = h("div", {}, exportButton, importButton);
     backupActions.className = "wi-local-actions";
-    const badge = h("span", {}, "本机存储");
+    const badge = h("span", {}, "仅本机");
     badge.className = "wi-local-badge";
     const heading = h("div", {}, h("h2", {}, "收集箱设置"), badge);
     heading.className = "wi-local-heading";
     const groups = h("details", {}, h("summary", {}, "分组管理"), renderGroupManager(null, { compact: true }));
+    const cloudAi = localMode ? null : buildCloudAiSection();
+    const updateConnState = (info) => {
+      const isConn = info?.connected === true;
+      badge.textContent = isConn ? "已连云端" : "仅本机";
+      if (cloudAi) cloudAi.updateConnected(isConn);
+    };
     const sync = getRuntime().createStoragePanel({
-      extension: !!localMode, getInfo: () => library.info(),
+      extension: !!localMode,
+      getInfo: async () => {
+        const info = await library.info();
+        updateConnState(info);
+        return info;
+      },
       action: (name, payload) => library.action(name, payload),
       onChanged: () => { groupsLoaded = false; groupsPromise = null; savedItemsCache = null; },
       makeButton: (label, onClick, variant) => mkBtn(label,
@@ -3526,25 +3685,19 @@
     });
     const surface = h("div", {},
       sync.element,
+      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : [cloudAi.element]),
       row("本地资料", "备份收藏和分组，导入时保留已有资料。", backupActions),
       file, status,
-      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : []),
       row("面板位置", "选择收集箱打开的位置。", positions),
       groups,
     );
     surface.className = "wi-local-surface";
-    if (!localMode) {
-      const {worker, token} = $storage.get();
-      surface.append(row("原云端模式", "直接使用 Worker 收藏和对话。切换不会迁移或清空本地资料。",
-        mkBtn(worker && token ? "切回云端" : "设置原云端模式", undefined, false, () => switchLibrary(false))));
-    }
     const layout = h("div", {}, heading, surface);
     layout.className = "wi-local-settings";
     body.append(layout);
   }
 
   function buildSettingsTab(body) {
-    const { worker, token } = $storage.get();
     const positions = mkTrack();
     const positionButtons = {};
     const paintPosition = () => {
@@ -3559,228 +3712,7 @@
       positionButtons[pos] = b; positions.append(b);
     }
     paintPosition();
-    if (library) {
-      buildLocalSettings(body, positions);
-      return;
-    }
-    body.append(bento(
-      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
-        h("div", {},
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "存储模式"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "2px" }, "正在使用原 Worker 收集箱。也可以先保存在本机，按需上传。")),
-        mkBtn("切换到本地收集箱", undefined, false, () => switchLibrary(true))),
-    ));
-    body.append(bento(
-      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
-        h("div", {},
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "界面与弹出位置"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "2px" }, "深浅色自动跟随系统；可选择面板在网页居中或靠右侧悬浮")),
-        positions),
-    ));
-    const field = (labelText, input) =>
-      h("div", { "min-width": "0" },
-        h("div", { "font-size": "11.5px", "font-weight": "500", color: C.sub, "margin-bottom": "5px" }, labelText), input);
-
-    // autocomplete 属性抑制浏览器把配置项当成登录表单自动填充
-    const noAutofill = (input, kind) => {
-      input.setAttribute("autocomplete", kind || "off");
-      input.setAttribute("name", "wi-" + Math.random().toString(36).slice(2, 8));
-      return input;
-    };
-    const workerInput = noAutofill(mkInput(worker, "https://webbin.xxx.workers.dev"));
-    const tokenInput = noAutofill(mkInput(token, "部署 Worker 时设置的 TOKEN"));
-    tokenInput.type = "password";
-    const apiBaseInput = noAutofill(mkInput("", "https://api.deepseek.com/v1"));
-    const apiKeyInput = noAutofill(mkInput("", "留空/保持掩码则不修改"), "new-password");
-    apiKeyInput.type = "password";
-
-    // 密码框右侧的小眼睛:切换明文/掩码显示
-    const withEye = (input) => {
-      const wrap = h("div", { position: "relative", display: "block" }, input);
-      input.style.setProperty("padding-right", "34px");
-      const eye = h("button", {
-        position: "absolute", right: "8px", top: "50%", transform: "translateY(-50%)",
-        cursor: "pointer", "font-size": "14px", "user-select": "none",
-        "line-height": "1", "z-index": "1", opacity: "0.75", color: C.sub,
-        background: "transparent", border: "none", padding: "6px",
-      }, svgIcon("eye"));
-      eye.type = "button";
-      eye.title = "显示/隐藏";
-      eye.setAttribute("aria-label", "显示/隐藏密码");
-      eye.setAttribute("aria-pressed", "false");
-      eye.addEventListener("click", () => {
-        const show = input.type === "password";
-        input.type = show ? "text" : "password";
-        eye.replaceChildren(svgIcon(show ? "eyeOff" : "eye"));
-        eye.setAttribute("aria-pressed", String(show));
-        eye.style.opacity = show ? "1" : "0.75";
-      });
-      wrap.append(eye);
-      return wrap;
-    };
-    const modelSelect = h("select", {
-      width: "100%", padding: "8px 28px 8px 11px", "border-radius": "10px",
-      border: `1px solid ${C.border}`, background: C.bg2, color: C.text, "font-size": "12.5px",
-    }, h("option", { value: "" }, "点击下方「刷新模型列表」拉取"));
-    modelSelect.className = "wi-select-pill";
-    const modelInput = noAutofill(mkInput("", "下拉没有时,手动输入模型名"));
-    modelSelect.addEventListener("change", () => { if (modelSelect.value) modelInput.value = modelSelect.value; });
-
-    const connBadge = h("span", {
-      "font-size": "11px", "font-weight": "600", padding: "3px 9px", "border-radius": "9999px",
-      background: worker && token ? C.okSoft : C.bg2,
-      color: worker && token ? C.ok : C.muted,
-    }, worker && token ? "● 已配置" : "未配置");
-    const paintConnBadge = (ok) => {
-      const has = workerInput.value.trim() && tokenInput.value.trim();
-      connBadge.textContent = ok ? "● 已连接" : (has ? "● 已配置" : "未配置");
-      connBadge.style.setProperty("background", (ok || has) ? C.okSoft : C.bg2);
-      connBadge.style.setProperty("color", (ok || has) ? C.ok : C.muted);
-    };
-
-    const saveLocal = mkBtn("保存连接信息", undefined, true, () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      paintConnBadge(false);
-      toast("已保存连接信息 ✓");
-    });
-
-    // 一键验证 Worker 地址与 Token 是否可用
-    const testConn = mkBtn("测试连接", () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      testConn.disabled = true;
-      testConn.textContent = "测试中…";
-      gmFetch("GET", "/api/items")
-        .then(() => { paintConnBadge(true); toast("连接成功 ✓ 地址与 Token 均可用"); })
-        .catch((e) => toast("连接失败: " + e.message, true))
-        .finally(() => {
-          testConn.disabled = false;
-          testConn.textContent = "测试连接";
-        });
-    });
-
-    // 拉取模型列表并填充下拉;silentFail 时不单独弹错误,由调用方合并提示
-    const doRefreshModels = (silentFail) => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      return gmFetch("POST", "/api/models", {})
-        .then(({ models, current }) => {
-          modelSelect.replaceChildren(h("option", { value: "" }, `共 ${models.length} 个模型`));
-          for (const m of models) modelSelect.append(h("option", { value: m }, m));
-          if (current && models.includes(current)) modelSelect.value = current;
-          if (current) modelInput.value = current;
-          // 同步给对话页的模型下拉(之前只填设置页下拉,对话下拉读的缓存永远为空)
-          try {
-            GM_setValue("models_cache", models);
-            GM_setValue("models_cache_at", Date.now());
-          } catch { /* 存储满忽略 */ }
-          return models.length;
-        })
-        .catch((e) => { if (!silentFail) toast(e.message, true); throw e; });
-    };
-
-    // 云端配置回显:打开设置页先显示本地缓存,再静默拉最新(失败不打扰)
-    function applySettings(s) {
-      apiBaseInput.value = s.api_base || "";
-      modelInput.value = s.model || "";
-      apiKeyInput.value = "";
-      if (s.api_key_masked) apiKeyInput.placeholder = `当前: ${s.api_key_masked}(不改则保留)`;
-    }
-    function cacheSettings(s) {
-      try { GM_setValue("settings_cache", { api_base: s.api_base || "", model: s.model || "", api_key_masked: s.api_key_masked || "" }); } catch { /* 存储满忽略 */ }
-    }
-    const sCache = GM_getValue("settings_cache", null);
-    if (sCache) applySettings(sCache);
-    gmFetch("GET", "/api/settings")
-      .then((s) => { applySettings(s); cacheSettings(s); })
-      .catch(() => { /* 静默:网络不通时保留缓存显示 */ });
-
-    const loadCfg = mkBtn("读取云端 LLM 配置", () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      loadCfg.disabled = true;
-      loadCfg.textContent = "读取中…";
-      gmFetch("GET", "/api/settings")
-        .then((s) => {
-          applySettings(s);
-          cacheSettings(s);
-          toast("已读取云端配置 ✓"); // 先反馈配置结果,不等模型列表(可能挂到 120s 超时)
-          // 随后自动拉一次模型列表,免去每次手动刷新;失败不影响配置读取结果
-          return doRefreshModels(true)
-            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
-            .catch(() => toast("模型列表拉取失败,可点「刷新模型列表」重试", true));
-        })
-        .catch((e) => toast(e.message, true))
-        .finally(() => {
-          loadCfg.disabled = false;
-          loadCfg.textContent = "读取云端 LLM 配置";
-        });
-    });
-
-    const saveCfg = mkBtn("保存 LLM 配置到云端", undefined, true, () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      saveCfg.disabled = true;
-      saveCfg.textContent = "保存中…";
-      gmFetch("POST", "/api/settings", {
-        api_base: apiBaseInput.value.trim(),
-        api_key: apiKeyInput.value.trim(),
-        model: modelInput.value.trim(),
-      })
-        .then((s) => {
-          apiKeyInput.value = "";
-          apiKeyInput.placeholder = s.api_key_masked ? `当前: ${s.api_key_masked}` : "";
-          cacheSettings(s); // 本地留档,下次打开设置页直接回显
-          toast("LLM 配置已保存 ✓");
-          return doRefreshModels(true)
-            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
-            .catch(() => toast("模型列表拉取失败,可手动刷新", true));
-        })
-        .catch((e) => toast(e.message, true))
-        .finally(() => {
-          saveCfg.disabled = false;
-          saveCfg.textContent = "保存 LLM 配置到云端";
-        });
-    });
-
-    const refreshModels = mkBtn("刷新模型列表", () => {
-      refreshModels.disabled = true;
-      refreshModels.textContent = "拉取中…";
-      doRefreshModels(false)
-        .then((n) => toast(`已拉取 ${n} 个模型 ✓`))
-        .catch(() => {})
-        .finally(() => {
-          refreshModels.disabled = false;
-          refreshModels.textContent = "刷新模型列表";
-        });
-    });
-
-    body.append(
-      bento(
-        h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "margin-bottom": "12px" },
-          h("div", {},
-            h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "Cloudflare Worker 云端连接"),
-            h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "1px" }, "同步与存储网页正文、字幕及自定义分组")),
-          connBadge),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px" },
-          field("Worker 地址", workerInput),
-          field("鉴权 Token", withEye(tokenInput))),
-        h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveLocal, testConn, loadCfg),
-      ),
-      bento(
-        h("div", { "margin-bottom": "12px" },
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "LLM 模型服务与分组管理"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "1px" }, "OpenAI 兼容接口 · 密钥安全存放于服务端 KV，前端仅回显掩码")),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px" },
-          field("LLM API Base", apiBaseInput),
-          field("API Key", withEye(apiKeyInput))),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px", "margin-top": "10px" },
-          field("模型列表选择", modelSelect),
-          field("或手动输入模型名", modelInput)),
-        h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveCfg, refreshModels),
-        renderGroupManager()),
-    );
+    buildLocalSettings(body, positions);
   }
 
   // ---- 分组管理(设置页 & 已保存页胶囊标签云) ----
@@ -4704,16 +4636,6 @@
   }
 
   function buildChatTab(body) {
-    if (library && !localMode) {
-      body.append(h("div", { padding: "14px" }, bento(
-        h("div", { display: "flex", "align-items": "center", gap: "8px", "margin-bottom": "6px" },
-          svgIcon("sparkles", 15),
-          h("span", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "AI 知识库对话")),
-        h("div", { "font-size": "12px", color: C.sub, "line-height": "1.6" },
-          "油猴本地模式可直接收藏和导出。AI 对话请使用桌面扩展或原 Worker 收集箱。"),
-      )));
-      return;
-    }
     // 左右 14px 留白:顶栏/消息/输入区与其它 Tab 保持视觉对齐
     const root = h("div", { height: "100%", "box-sizing": "border-box", display: "flex", "flex-direction": "column", padding: "0 14px 12px" });
     body.append(root);

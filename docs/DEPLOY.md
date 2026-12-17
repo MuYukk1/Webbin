@@ -5,7 +5,7 @@
 
 ## 账号空间与多端同步检查
 
-无云端需求可直接安装[油猴脚本](../userscript/webbin.user.js)或[本地扩展](../extension/README.md)。已配置旧版 Worker 的油猴用户默认沿用旧云端模式，也可随时切到统一的账号空间同步模型（详见 [`SYNC_MODEL.md`](SYNC_MODEL.md)）。配置项、聊天记录和浏览器登录凭据不会打包进收藏备份。
+无云端需求可直接安装[油猴脚本](../userscript/webbin.user.js)或[浏览器扩展](../extension/README.md)。已配置旧版 Worker 地址与口令的油猴用户升级后会自动复用原有配置并接入统一的账号空间同步模型（同时保留云端 AI 设置与对话，无需切换旧界面；详见 [`SYNC_MODEL.md`](SYNC_MODEL.md)）。配置项、聊天记录和浏览器登录凭据不会打包进收藏备份。
 
 1. 升级现有 Worker，保留原有 KV、口令和地址。新增的同步接口（`/api/sync/info`、`/api/sync/snapshot`、`/api/sync/items`、`/api/sync/patch`、`/api/sync/delete`）复用现有 `KV` 与 `TOKEN` 绑定，无需新建 KV，部署兼容版本保持为 1。
 2. 在「设置 → 存储与同步 → 配置 Cloudflare」中连接 Worker 后，云端资料会直接出现在「已保存」中（正文按需拉取），此后新收藏自动归入当前账号并多端同步；未连接时保存的「仅本机」资料可通过「移入云端」或「移入当前账号」纳入云端统一管理。

@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.10.0
+// @version      0.10.1
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -1381,12 +1381,14 @@
       if (jsonSize(data) > MAX_BYTES) throw new Error("单卷超过 40 MiB，请先单独导出超大资料。");
       return data;
     }
-    async function api(method, path, body = {}) {
+    async function api(method, path, body = {}, opts = {}) {
       const url = new URL(path, "https://webbin.local");
       const p = url.pathname;
       const params = url.searchParams;
-      if (p === "/api/settings" && method === "GET") return {};
       const cfg = await uploads.config();
+      if (p === "/api/settings" && method === "GET" && (!cfg?.endpoint || !cfg?.token)) {
+        return { api_base: "", model: "", api_key_masked: "", configured: false };
+      }
       if (p === "/api/save" && method === "POST") {
         const kindRes = parseKind(body.kind);
         if (!kindRes.ok) throw new LibraryError(kindRes.error);
@@ -1597,7 +1599,53 @@
         const next = offset + page.length;
         return { total: sorted.length, items: page, next_cursor: next < sorted.length ? String(next) : null };
       }
-      throw new Error("本地脚本未配置 AI 服务，请使用扩展的 AI 设置或原云端模式。");
+      if (["/api/settings", "/api/models", "/api/chat", "/api/summarize"].includes(p)) {
+        if (!cfg?.endpoint || !cfg?.token) {
+          throw new Error("请先在「设置 → 存储与同步」连接 Cloudflare 账号后使用云端 AI 功能。");
+        }
+        if (p === "/api/summarize" && method === "POST") {
+          const id = body?.id;
+          const acctMeta = id ? await store.get(acctMetaKey(cfg.library, id), "json") : null;
+          if (!acctMeta) {
+            const localExists = id && await store.get("item:" + id);
+            if (localExists) throw new Error("仅本机收藏需要先移入云端账号后才能使用云端 AI 总结。");
+            throw new Error("条目不存在");
+          }
+          const pendingOp = await store.get(acctOpKey(cfg.library, id), "json");
+          if (pendingOp?.op === "create") {
+            throw new Error("该条收藏正在同步到云端，请稍后再试。");
+          }
+        }
+        const res = await transport(
+          cfg.endpoint,
+          cfg.token,
+          p,
+          method === "POST" ? body || {} : void 0,
+          { method, timeout: opts?.timeout || 12e4, onAbort: opts?.onAbort }
+        );
+        const data = res?.data && typeof res.data === "object" ? res.data : {};
+        if (res.status >= 400 || data.error) {
+          const err = data.error;
+          const msg = typeof err === "string" ? err : err && (err.message || err.code) || `HTTP ${res.status}`;
+          throw new Error(String(msg).slice(0, 300));
+        }
+        if (p === "/api/summarize" && method === "POST" && body?.id && typeof data.summary === "string") {
+          const id = body.id;
+          const meta = await store.get(acctMetaKey(cfg.library, id), "json");
+          if (meta) {
+            const ts = now();
+            const nextMeta = { ...meta, summary: data.summary, summarized_at: ts, updated_at: Math.max(meta.updated_at || 0, ts) };
+            const entries = [[acctMetaKey(cfg.library, id), JSON.stringify(nextMeta)]];
+            const cachedBody = await store.get(acctBodyKey(cfg.library, id), "json");
+            if (cachedBody) {
+              entries.push([acctBodyKey(cfg.library, id), JSON.stringify({ ...cachedBody, summary: data.summary, summarized_at: ts, updated_at: nextMeta.updated_at })]);
+            }
+            await store.batch(entries);
+          }
+        }
+        return data;
+      }
+      throw new Error("不支持的接口：" + p);
     }
     return {
       kv,
@@ -1673,16 +1721,19 @@
     };
     return store;
   }
-  function requestGM(endpoint, token, path, body) {
-    return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
-        method: body ? "POST" : "GET",
+  function requestGM(endpoint, token, path, body, opts = {}) {
+    let handle = null;
+    let aborted = false;
+    const p = new Promise((resolve, reject) => {
+      const method = opts.method || (body !== void 0 ? "POST" : "GET");
+      handle = GM_xmlhttpRequest({
+        method,
         url: endpoint + path,
         headers: { "content-type": "application/json", "x-token": token },
         anonymous: true,
         redirect: "error",
-        timeout: 3e4,
-        data: body ? JSON.stringify(body) : void 0,
+        timeout: opts.timeout || 3e4,
+        data: body !== void 0 ? JSON.stringify(body) : void 0,
         onload(r) {
           if (r.finalUrl && new URL(r.finalUrl).origin !== endpoint) return reject(new Error("上传地址发生跳转"));
           let data;
@@ -1694,11 +1745,24 @@
           const retryAfter = /^retry-after:\s*([^\r\n]+)/im.exec(r.responseHeaders || "")?.[1];
           resolve({ status: r.status, data, retryAfter });
         },
-        onabort: () => reject(new Error("上传已取消")),
+        onabort: () => reject(new Error("已取消")),
         ontimeout: () => reject(new Error("连接超时")),
         onerror: () => reject(new Error("无法连接 Worker"))
       });
+      if (aborted) try {
+        handle?.abort?.();
+      } catch {
+      }
     });
+    p.abort = () => {
+      aborted = true;
+      try {
+        handle?.abort?.();
+      } catch {
+      }
+    };
+    if (opts.onAbort) opts.onAbort(p.abort);
+    return p;
   }
 
   // userscript/src/ui/storage-panel.js
@@ -2308,7 +2372,7 @@
   }
 
   // userscript/src/ui/local.css
-  var local_default = '[data-wi-ui] .wi-local-settings {\n  --local-bg: var(--wi-bg, #fbfbfa);\n  --local-bg2: var(--wi-bg2, #efefec);\n  --local-surface: var(--wi-card, #f3f3f0);\n  --local-elevated: var(--wi-surface, #ffffff);\n  --local-line: var(--wi-border, rgba(24, 24, 27, 0.08));\n  --local-line-strong: var(--wi-border-strong, rgba(24, 24, 27, 0.14));\n  --local-text: var(--wi-text, #18181b);\n  --local-sub: var(--wi-sub, #68686f);\n  --local-muted: var(--wi-muted, #94949c);\n  --local-primary-bg: var(--wi-primary-bg, #18181b);\n  --local-primary-fg: var(--wi-primary-fg, #ffffff);\n  --local-accent: var(--wi-accent, #3b6ff5);\n  --local-accent-soft: var(--wi-accent-soft, rgba(59, 111, 245, 0.12));\n  --local-ok: var(--wi-ok, #299764);\n  --local-ok-soft: var(--wi-ok-soft, rgba(41, 151, 100, 0.14));\n  --local-danger: var(--wi-danger, #e5484d);\n  --local-danger-soft: var(--wi-danger-soft, rgba(229, 72, 77, 0.12));\n  --local-card-shadow: var(--wi-card-shadow, 0 2px 6px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.03));\n  --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 8px 20px rgba(0, 0, 0, 0.07), 0 2px 6px rgba(0, 0, 0, 0.04));\n  --local-pill-shadow: var(--wi-pill-shadow, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04));\n  --local-well-shadow: inset 0 1px 2px rgba(24, 24, 27, 0.05);\n  --local-tile-shadow: 0 1px 3px rgba(24, 24, 27, 0.06), 0 1px 2px rgba(24, 24, 27, 0.03);\n  --local-tile-shadow-hover: 0 4px 12px rgba(24, 24, 27, 0.08), 0 1px 3px rgba(24, 24, 27, 0.04);\n  color: var(--local-text);\n  padding: 0 0 4px;\n}\n\n@media (prefers-color-scheme: dark) {\n  [data-wi-ui] .wi-local-settings {\n    --local-bg: var(--wi-bg, #16171b);\n    --local-bg2: var(--wi-bg2, #202228);\n    --local-surface: var(--wi-card, #1c1e24);\n    --local-elevated: var(--wi-surface, #262932);\n    --local-line: var(--wi-border, rgba(255, 255, 255, 0.08));\n    --local-line-strong: var(--wi-border-strong, rgba(255, 255, 255, 0.15));\n    --local-text: var(--wi-text, #f3f4f6);\n    --local-sub: var(--wi-sub, #9ca3af);\n    --local-muted: var(--wi-muted, #6b7280);\n    --local-primary-bg: var(--wi-primary-bg, #f3f4f6);\n    --local-primary-fg: var(--wi-primary-fg, #111215);\n    --local-accent: var(--wi-accent, #5b8def);\n    --local-accent-soft: var(--wi-accent-soft, rgba(91, 141, 239, 0.14));\n    --local-ok: var(--wi-ok, #3dd68c);\n    --local-ok-soft: var(--wi-ok-soft, rgba(61, 214, 140, 0.14));\n    --local-danger: var(--wi-danger, #f2555a);\n    --local-danger-soft: var(--wi-danger-soft, rgba(242, 85, 90, 0.14));\n    --local-card-shadow: var(--wi-card-shadow, 0 2px 8px rgba(0, 0, 0, 0.28));\n    --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 10px 24px rgba(0, 0, 0, 0.42), 0 4px 10px rgba(0, 0, 0, 0.26));\n    --local-pill-shadow: var(--wi-pill-shadow, 0 2px 6px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.24));\n    --local-well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.32);\n    --local-tile-shadow: 0 2px 6px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.04);\n    --local-tile-shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.07);\n  }\n}\n\n/* 使用 :where() 保持零额外优先级，防止重置覆盖后续 .wi-sp-* 间距 */\n[data-wi-ui] :where(.wi-local-settings) :where(h2, h3, p, ul) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  font-family: inherit;\n}\n\n[data-wi-ui] .wi-local-heading {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 0 2px;\n  margin: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-heading h2 {\n  font-size: 13.5px;\n  font-weight: 600;\n  letter-spacing: -0.01em;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 3px 9px;\n  border-radius: 9999px;\n  background: var(--local-ok-soft);\n  color: var(--local-ok);\n  font-size: 11px;\n  font-weight: 600;\n  line-height: 1.3;\n}\n\n[data-wi-ui] .wi-local-badge::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-radius: 50%;\n  background: currentColor;\n  flex: none;\n}\n\n[data-wi-ui] .wi-local-surface {\n  border: 1px solid var(--local-line);\n  border-radius: 18px;\n  background: var(--local-surface);\n  box-shadow: var(--local-card-shadow);\n  padding: 2px 14px;\n}\n\n[data-wi-ui] .wi-local-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px 14px;\n  padding: 12px 0;\n}\n\n[data-wi-ui] .wi-local-row + .wi-local-row,\n[data-wi-ui] .wi-local-status + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details:not(:first-child) {\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-local-row h3,\n[data-wi-ui] .wi-local-surface > details > summary {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-row p,\n[data-wi-ui] .wi-local-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-local-row p {\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-local-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n[data-wi-ui] .wi-local-row .wi-btn {\n  padding: 5px 12px;\n  font-size: 12px;\n  line-height: 1.35;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-primary {\n  background: var(--local-primary-bg) !important;\n  color: var(--local-primary-fg) !important;\n  border-color: transparent !important;\n  font-weight: 600;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-danger {\n  background: var(--local-danger-soft) !important;\n  color: var(--local-danger) !important;\n  border-color: transparent !important;\n  box-shadow: none !important;\n}\n\n[data-wi-ui] .wi-local-status:empty {\n  display: none;\n}\n\n[data-wi-ui] .wi-local-status:not(:empty) {\n  padding: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary {\n  min-height: 44px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  cursor: pointer;\n  user-select: none;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary::before {\n  content: "";\n  width: 6px;\n  height: 6px;\n  border-right: 1.6px solid var(--local-sub);\n  border-bottom: 1.6px solid var(--local-sub);\n  flex: none;\n  rotate: -45deg;\n  margin-left: 1px;\n}\n\n[data-wi-ui] .wi-local-surface > details[open] > summary::before {\n  rotate: 45deg;\n}\n\n@media (prefers-reduced-motion: no-preference) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before {\n    transition: rotate 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;\n  }\n}\n\n[data-wi-ui] .wi-local-surface > details > summary:hover::before {\n  border-color: var(--local-text);\n}\n\n[data-wi-ui] .wi-local-surface > details[open] {\n  padding-bottom: 12px;\n}\n\n[data-wi-ui] .wi-storage-panel > summary > :first-child {\n  flex: none;\n}\n\n[data-wi-ui] .wi-sp-meta {\n  margin-left: auto;\n  color: var(--local-sub);\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 9999px;\n  padding: 2px 9px;\n  font-size: 11px;\n  font-weight: 500;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n[data-wi-ui] .wi-sp-body {\n  overflow-wrap: anywhere;\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 13px;\n  box-shadow: var(--local-well-shadow);\n  padding: 12px;\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-sp-section {\n  display: block;\n  padding: 0;\n}\n\n[data-wi-ui] .wi-sp-section + .wi-sp-section {\n  margin-top: 12px;\n  padding-top: 12px;\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-section h3 {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--local-text);\n}\n\n[data-wi-ui] .wi-sp-kinds {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));\n  gap: 7px;\n  margin: 10px 0 8px;\n  list-style: none;\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-sp-kinds li {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 10px;\n  border-radius: 11px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n  box-shadow: var(--local-tile-shadow);\n  color: var(--local-text);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-sp-kinds li > :last-child {\n  color: var(--local-sub);\n  font-weight: 400;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n}\n\n[data-wi-ui] .wi-sp-note {\n  margin-top: 6px;\n  font-size: 11px;\n  line-height: 1.45;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta {\n  margin-top: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-upload-meta p {\n  margin-top: 0;\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-upload-meta .wi-sp-hint {\n  font-size: 11px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details {\n  margin-top: 4px;\n  padding: 6px 10px;\n  border-radius: 10px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  cursor: pointer;\n  font-size: 11.5px;\n  font-weight: 500;\n  color: var(--local-sub);\n  user-select: none;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-right: 1.5px solid currentColor;\n  border-bottom: 1.5px solid currentColor;\n  flex: none;\n  rotate: -45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details[open] > summary::before {\n  rotate: 45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > p {\n  margin-top: 4px;\n  font-size: 11px;\n  color: var(--local-danger);\n}\n\n[data-wi-ui] .wi-sp-upload-actions {\n  margin-top: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm {\n  margin-top: 12px;\n  padding: 12px 13px;\n  border-radius: 13px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line-strong);\n  box-shadow: var(--local-card-shadow-hover);\n  flex-direction: column;\n  align-items: stretch;\n  gap: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm p {\n  margin-top: 4px;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-confirm p + p {\n  margin-top: 3px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-status-box {\n  margin-top: 10px;\n  padding-top: 9px;\n  border-top: 1px solid var(--local-line);\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-body .wi-sp-error {\n  color: var(--local-danger);\n  font-weight: 500;\n}\n\n@media (pointer: coarse) {\n  [data-wi-ui] .wi-local-row .wi-btn {\n    min-height: 44px;\n    padding: 8px 15px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before,\n  [data-wi-ui] .wi-sp-import-list li {\n    transition: none;\n    translate: none;\n  }\n}\n\n@media (max-width: 440px) {\n  [data-wi-ui].wi-local-panel .wi-local-header {\n    flex-wrap: wrap;\n    row-gap: 8px;\n  }\n  [data-wi-ui].wi-local-panel .wi-position-hint {\n    display: none;\n  }\n  [data-wi-ui] .wi-local-surface {\n    padding: 2px 12px;\n  }\n}\n';
+  var local_default = '[data-wi-ui] .wi-local-settings {\n  --local-bg: var(--wi-bg, #fbfbfa);\n  --local-bg2: var(--wi-bg2, #efefec);\n  --local-surface: var(--wi-card, #f3f3f0);\n  --local-elevated: var(--wi-surface, #ffffff);\n  --local-line: var(--wi-border, rgba(24, 24, 27, 0.08));\n  --local-line-strong: var(--wi-border-strong, rgba(24, 24, 27, 0.14));\n  --local-text: var(--wi-text, #18181b);\n  --local-sub: var(--wi-sub, #68686f);\n  --local-muted: var(--wi-muted, #94949c);\n  --local-primary-bg: var(--wi-primary-bg, #18181b);\n  --local-primary-fg: var(--wi-primary-fg, #ffffff);\n  --local-accent: var(--wi-accent, #3b6ff5);\n  --local-accent-soft: var(--wi-accent-soft, rgba(59, 111, 245, 0.12));\n  --local-ok: var(--wi-ok, #299764);\n  --local-ok-soft: var(--wi-ok-soft, rgba(41, 151, 100, 0.14));\n  --local-danger: var(--wi-danger, #e5484d);\n  --local-danger-soft: var(--wi-danger-soft, rgba(229, 72, 77, 0.12));\n  --local-card-shadow: var(--wi-card-shadow, 0 2px 6px rgba(0, 0, 0, 0.04), 0 1px 2px rgba(0, 0, 0, 0.03));\n  --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 8px 20px rgba(0, 0, 0, 0.07), 0 2px 6px rgba(0, 0, 0, 0.04));\n  --local-pill-shadow: var(--wi-pill-shadow, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04));\n  --local-well-shadow: inset 0 1px 2px rgba(24, 24, 27, 0.05);\n  --local-tile-shadow: 0 1px 3px rgba(24, 24, 27, 0.06), 0 1px 2px rgba(24, 24, 27, 0.03);\n  --local-tile-shadow-hover: 0 4px 12px rgba(24, 24, 27, 0.08), 0 1px 3px rgba(24, 24, 27, 0.04);\n  color: var(--local-text);\n  padding: 0 0 4px;\n}\n\n@media (prefers-color-scheme: dark) {\n  [data-wi-ui] .wi-local-settings {\n    --local-bg: var(--wi-bg, #16171b);\n    --local-bg2: var(--wi-bg2, #202228);\n    --local-surface: var(--wi-card, #1c1e24);\n    --local-elevated: var(--wi-surface, #262932);\n    --local-line: var(--wi-border, rgba(255, 255, 255, 0.08));\n    --local-line-strong: var(--wi-border-strong, rgba(255, 255, 255, 0.15));\n    --local-text: var(--wi-text, #f3f4f6);\n    --local-sub: var(--wi-sub, #9ca3af);\n    --local-muted: var(--wi-muted, #6b7280);\n    --local-primary-bg: var(--wi-primary-bg, #f3f4f6);\n    --local-primary-fg: var(--wi-primary-fg, #111215);\n    --local-accent: var(--wi-accent, #5b8def);\n    --local-accent-soft: var(--wi-accent-soft, rgba(91, 141, 239, 0.14));\n    --local-ok: var(--wi-ok, #3dd68c);\n    --local-ok-soft: var(--wi-ok-soft, rgba(61, 214, 140, 0.14));\n    --local-danger: var(--wi-danger, #f2555a);\n    --local-danger-soft: var(--wi-danger-soft, rgba(242, 85, 90, 0.14));\n    --local-card-shadow: var(--wi-card-shadow, 0 2px 8px rgba(0, 0, 0, 0.28));\n    --local-card-shadow-hover: var(--wi-card-shadow-hover, 0 10px 24px rgba(0, 0, 0, 0.42), 0 4px 10px rgba(0, 0, 0, 0.26));\n    --local-pill-shadow: var(--wi-pill-shadow, 0 2px 6px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.24));\n    --local-well-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.32);\n    --local-tile-shadow: 0 2px 6px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.04);\n    --local-tile-shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.07);\n  }\n}\n\n/* 使用 :where() 保持零额外优先级，防止重置覆盖后续 .wi-sp-* 间距 */\n[data-wi-ui] :where(.wi-local-settings) :where(h2, h3, p, ul) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  font-family: inherit;\n}\n\n[data-wi-ui] .wi-local-heading {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 0 2px;\n  margin: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-heading h2 {\n  font-size: 13.5px;\n  font-weight: 600;\n  letter-spacing: -0.01em;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 3px 9px;\n  border-radius: 9999px;\n  background: var(--local-ok-soft);\n  color: var(--local-ok);\n  font-size: 11px;\n  font-weight: 600;\n  line-height: 1.3;\n}\n\n[data-wi-ui] .wi-local-badge::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-radius: 50%;\n  background: currentColor;\n  flex: none;\n}\n\n[data-wi-ui] .wi-local-surface {\n  border: 1px solid var(--local-line);\n  border-radius: 18px;\n  background: var(--local-surface);\n  box-shadow: var(--local-card-shadow);\n  padding: 2px 14px;\n}\n\n[data-wi-ui] .wi-local-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px 14px;\n  padding: 12px 0;\n}\n\n[data-wi-ui] .wi-local-row + .wi-local-row,\n[data-wi-ui] .wi-local-status + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details:not(:first-child) {\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-local-row h3,\n[data-wi-ui] .wi-local-surface > details > summary {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-row p,\n[data-wi-ui] .wi-local-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-local-row p {\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-local-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n[data-wi-ui] .wi-local-row .wi-btn {\n  padding: 5px 12px;\n  font-size: 12px;\n  line-height: 1.35;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-primary {\n  background: var(--local-primary-bg) !important;\n  color: var(--local-primary-fg) !important;\n  border-color: transparent !important;\n  font-weight: 600;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-danger {\n  background: var(--local-danger-soft) !important;\n  color: var(--local-danger) !important;\n  border-color: transparent !important;\n  box-shadow: none !important;\n}\n\n[data-wi-ui] .wi-local-status:empty {\n  display: none;\n}\n\n[data-wi-ui] .wi-local-status:not(:empty) {\n  padding: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary {\n  min-height: 44px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  cursor: pointer;\n  user-select: none;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary::before {\n  content: "";\n  width: 6px;\n  height: 6px;\n  border-right: 1.6px solid var(--local-sub);\n  border-bottom: 1.6px solid var(--local-sub);\n  flex: none;\n  rotate: -45deg;\n  margin-left: 1px;\n}\n\n[data-wi-ui] .wi-local-surface > details[open] > summary::before {\n  rotate: 45deg;\n}\n\n@media (prefers-reduced-motion: no-preference) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before {\n    transition: rotate 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;\n  }\n}\n\n[data-wi-ui] .wi-local-surface > details > summary:hover::before {\n  border-color: var(--local-text);\n}\n\n[data-wi-ui] .wi-local-surface > details[open] {\n  padding-bottom: 12px;\n}\n\n[data-wi-ui] .wi-storage-panel > summary > :first-child {\n  flex: none;\n}\n\n[data-wi-ui] .wi-sp-meta {\n  margin-left: auto;\n  color: var(--local-sub);\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 9999px;\n  padding: 2px 9px;\n  font-size: 11px;\n  font-weight: 500;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n[data-wi-ui] .wi-sp-body {\n  overflow-wrap: anywhere;\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 13px;\n  box-shadow: var(--local-well-shadow);\n  padding: 12px;\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-sp-section {\n  display: block;\n  padding: 0;\n}\n\n[data-wi-ui] .wi-sp-section + .wi-sp-section {\n  margin-top: 12px;\n  padding-top: 12px;\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-section h3 {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--local-text);\n}\n\n[data-wi-ui] .wi-sp-kinds {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));\n  gap: 7px;\n  margin: 10px 0 8px;\n  list-style: none;\n  font-size: 12px;\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-sp-kinds li {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 7px 10px;\n  border-radius: 11px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n  box-shadow: var(--local-tile-shadow);\n  color: var(--local-text);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-sp-kinds li > :last-child {\n  color: var(--local-sub);\n  font-weight: 400;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n}\n\n[data-wi-ui] .wi-sp-note {\n  margin-top: 6px;\n  font-size: 11px;\n  line-height: 1.45;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta {\n  margin-top: 6px;\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-upload-meta p {\n  margin-top: 0;\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-upload-meta .wi-sp-hint {\n  font-size: 11px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details {\n  margin-top: 4px;\n  padding: 6px 10px;\n  border-radius: 10px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary {\n  display: flex;\n  align-items: center;\n  gap: 7px;\n  cursor: pointer;\n  font-size: 11.5px;\n  font-weight: 500;\n  color: var(--local-sub);\n  user-select: none;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > summary::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-right: 1.5px solid currentColor;\n  border-bottom: 1.5px solid currentColor;\n  flex: none;\n  rotate: -45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details[open] > summary::before {\n  rotate: 45deg;\n}\n\n[data-wi-ui] .wi-sp-upload-meta details > p {\n  margin-top: 4px;\n  font-size: 11px;\n  color: var(--local-danger);\n}\n\n[data-wi-ui] .wi-sp-upload-actions {\n  margin-top: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm {\n  margin-top: 12px;\n  padding: 12px 13px;\n  border-radius: 13px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line-strong);\n  box-shadow: var(--local-card-shadow-hover);\n  flex-direction: column;\n  align-items: stretch;\n  gap: 10px;\n}\n\n[data-wi-ui] .wi-sp-confirm p {\n  margin-top: 4px;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-confirm p + p {\n  margin-top: 3px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-status-box {\n  margin-top: 10px;\n  padding-top: 9px;\n  border-top: 1px solid var(--local-line);\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-body .wi-sp-error {\n  color: var(--local-danger);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-ai-grid {\n  display: grid;\n  grid-template-columns: repeat(2, minmax(0, 1fr));\n  gap: 10px;\n}\n\n@media (max-width: 480px) {\n  [data-wi-ui] .wi-ai-grid {\n    grid-template-columns: 1fr;\n  }\n}\n\n@media (pointer: coarse) {\n  [data-wi-ui] .wi-local-row .wi-btn {\n    min-height: 44px;\n    padding: 8px 15px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  [data-wi-ui] .wi-local-surface > details > summary::before,\n  [data-wi-ui] .wi-sp-upload-meta details > summary::before,\n  [data-wi-ui] .wi-sp-import-list li {\n    transition: none;\n    translate: none;\n  }\n}\n\n@media (max-width: 440px) {\n  [data-wi-ui].wi-local-panel .wi-local-header {\n    flex-wrap: wrap;\n    row-gap: 8px;\n  }\n  [data-wi-ui].wi-local-panel .wi-position-hint {\n    display: none;\n  }\n  [data-wi-ui] .wi-local-surface {\n    padding: 2px 12px;\n  }\n}\n';
 
   // userscript/src/entry/runtime.js
   function openScriptLibrary() {
@@ -2326,24 +2390,84 @@
       });
       return result;
     }
+    let migratePromise = null;
+    async function ensureLegacyMigrated() {
+      if (GM_getValue("legacy_worker_migrated_v1", false)) return;
+      const existing = await store.get("cfg:sync", "json");
+      if (existing?.endpoint && existing?.token) {
+        GM_setValue("legacy_worker_migrated_v1", true);
+        return;
+      }
+      const rawWorker = String(GM_getValue("worker", "") || "").trim().replace(/\/+$/, "");
+      const rawToken = String(GM_getValue("token", "") || "").trim();
+      if (!rawWorker || !rawToken) {
+        GM_setValue("legacy_worker_migrated_v1", true);
+        return;
+      }
+      let origin = "";
+      try {
+        const target = new URL(/^https?:\/\//i.test(rawWorker) ? rawWorker : "https://" + rawWorker);
+        origin = target.origin;
+      } catch {
+        GM_setValue("legacy_worker_migrated_v1", true);
+        return;
+      }
+      if (!migratePromise) {
+        migratePromise = lib.action("configure", { endpoint: origin, token: rawToken }).then(() => {
+          GM_setValue("legacy_worker_migrated_v1", true);
+        }).catch(() => {
+        }).finally(() => {
+          migratePromise = null;
+        });
+      }
+      await migratePromise;
+    }
     return {
       ...lib,
-      resume: () => lib.uploads.kick(),
-      api(method, path, data) {
-        return method === "GET" ? writes.then(() => lib.api(method, path, data)) : write(() => lib.api(method, path, data));
+      resume: () => ensureLegacyMigrated().then(() => lib.uploads.kick()),
+      info: (recount) => ensureLegacyMigrated().then(() => lib.info(recount)),
+      api(method, path, data, opts = {}) {
+        let abortFn = null;
+        const runOpts = { ...opts, onAbort: (fn) => {
+          abortFn = fn;
+        } };
+        const isDirectRemote = path === "/api/chat" || path === "/api/models" || path === "/api/settings";
+        const run = () => lib.api(method, path, data, runOpts);
+        const p = ensureLegacyMigrated().then(() => {
+          if (isDirectRemote || method === "GET") return writes.then(run);
+          return write(run);
+        });
+        p.abort = () => abortFn?.();
+        return p;
       },
-      restore: (backup) => write(() => lib.restore(backup)),
+      restore: (backup) => ensureLegacyMigrated().then(() => write(() => lib.restore(backup))),
       async action(name, payload) {
         if (name === "configure") {
+          if (payload?.endpoint && payload?.token) {
+            const res2 = await lib.action(name, payload);
+            GM_setValue("legacy_worker_migrated_v1", true);
+            return res2;
+          }
           const { endpoint: previous } = await lib.info();
-          const endpoint = window.prompt("输入自己的 Webbin Worker 根地址（HTTPS）", previous || "https://");
+          const legacyWorker = String(GM_getValue("worker", "") || "").trim();
+          const endpoint = window.prompt("输入自己的 Webbin Worker 根地址（HTTPS）", previous || legacyWorker || "https://");
           if (!endpoint?.trim()) return;
           const target = new URL(endpoint.trim());
           if (target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash)
             throw new Error("请输入 HTTPS Worker 根地址");
           const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后新收藏将自动同步到此账号。");
           if (!token?.trim()) return;
-          return lib.action(name, { endpoint: target.origin, token });
+          const res = await lib.action(name, { endpoint: target.origin, token });
+          GM_setValue("legacy_worker_migrated_v1", true);
+          return res;
+        }
+        if (name === "disconnect") {
+          GM_setValue("legacy_worker_migrated_v1", true);
+          try {
+            GM_deleteValue("worker");
+            GM_deleteValue("token");
+          } catch {
+          }
         }
         return lib.action(name, payload);
       }
@@ -2752,7 +2876,7 @@
   function initializePanel() {
     if (initialized) return;
     const {worker, token} = $storage.get();
-    if (!localMode && GM_getValue("prefer_local_v1", !(worker && token))) {
+    if (!localMode) {
       library = getRuntime().openScriptLibrary();
       GM_addStyle(getRuntime().localCss);
     }
@@ -3847,7 +3971,7 @@
     return base ? base + "/userscript.user.js" : "";
   };
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.10.0";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.10.1";
   let versionCache = null;
 
   function renderVersionFooter(el, v) {
@@ -3868,34 +3992,13 @@
   }
 
   function initVersionFooter(el) {
-    if (library) {
-      el.replaceChildren(`Webbin 本地版 v${SCRIPT_VERSION} · 资料保存在此浏览器`);
+    if (localMode) {
+      el.replaceChildren(`Webbin 浏览器扩展 v${SCRIPT_VERSION}`);
       el.style.setProperty("color", C.sub);
       return;
     }
-    if (versionCache && Date.now() - versionCache.at < 10 * 60 * 1000) {
-      renderVersionFooter(el, versionCache);
-      return;
-    }
-    const url = updateUrl();
-    if (!url) {
-      versionCache = { at: Date.now(), mode: "noworker" };
-      renderVersionFooter(el, versionCache);
-      return;
-    }
-    el.textContent = `Webbin v${SCRIPT_VERSION} · 检查更新中…`;
-    gmRequest(url)
-      .then((r) => {
-        const m = (r.responseText || "").match(/@version\s+([0-9][0-9.]*)/);
-        if (!m) throw new Error("bad version");
-        versionCache = {
-          at: Date.now(),
-          latest: m[1],
-          mode: cmpVersion(m[1], SCRIPT_VERSION) > 0 ? "old" : "latest",
-        };
-      })
-      .catch(() => { versionCache = { at: Date.now(), mode: "error" }; })
-      .then(() => { if (el.isConnected) renderVersionFooter(el, versionCache); });
+    el.replaceChildren(`Webbin v${SCRIPT_VERSION}`);
+    el.style.setProperty("color", C.sub);
   }
 
   function togglePanel() {
@@ -3988,10 +4091,6 @@
         "font-weight": "700", "font-size": "12px", "box-shadow": C.pillShadow, "flex-shrink": "0",
       }, "W"),
       h("span", { "font-weight": "700", "font-size": "14px", "letter-spacing": "-0.01em", color: C.text, "white-space": "nowrap" }, "Webbin"),
-      library ? h("span", {
-        "font-size": "10.5px", "font-weight": "600", padding: "1px 7px", "border-radius": "9999px",
-        background: C.bg2, border: `1px solid ${C.border}`, color: C.sub, "white-space": "nowrap",
-      }, "本地") : null,
     );
     const tabs = mkTrack();
     const header = h("div", {
@@ -5764,13 +5863,186 @@
 
   // ---- Tab: 设置 ----
 
-  function switchLibrary(useLocal) {
-    const note = useLocal
-      ? "切换到本地收集箱并刷新页面？原云端资料仍保留。请在本地设置中单独连接上传，历史资料不会自动迁移。"
-      : "切换到原 Worker 收集箱？本地收藏仍保留，当前页将刷新。";
-    if (!window.confirm(note)) return;
-    GM_setValue("prefer_local_v1", useLocal);
-    location.reload();
+  function buildCloudAiSection(onConnectedRef) {
+    const meta = h("span", {}, "云端配置");
+    meta.className = "wi-sp-meta";
+    const summaryEl = h("summary", {}, h("span", {}, "AI 模型"), meta);
+    const bodyEl = h("div");
+    bodyEl.className = "wi-sp-card";
+    const details = h("details", {}, summaryEl, bodyEl);
+
+    let mounted = false;
+    let connected = false;
+
+    const field = (labelText, input) =>
+      h("div", { "min-width": "0" },
+        h("div", { "font-size": "11.5px", "font-weight": "500", color: C.sub, "margin-bottom": "5px" }, labelText), input);
+    const noAutofill = (input, kind) => {
+      input.setAttribute("autocomplete", kind || "off");
+      input.setAttribute("name", "wi-" + Math.random().toString(36).slice(2, 8));
+      return input;
+    };
+    const withEye = (input) => {
+      const wrap = h("div", { position: "relative", display: "block" }, input);
+      input.style.setProperty("padding-right", "34px");
+      const eye = h("button", {
+        position: "absolute", right: "8px", top: "50%", transform: "translateY(-50%)",
+        cursor: "pointer", "font-size": "14px", "user-select": "none",
+        "line-height": "1", "z-index": "1", opacity: "0.75", color: C.sub,
+        background: "transparent", border: "none", padding: "6px",
+      }, svgIcon("eye"));
+      eye.type = "button";
+      eye.title = "显示/隐藏";
+      eye.setAttribute("aria-label", "显示/隐藏密码");
+      eye.setAttribute("aria-pressed", "false");
+      eye.addEventListener("click", () => {
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        eye.replaceChildren(svgIcon(show ? "eyeOff" : "eye"));
+        eye.setAttribute("aria-pressed", String(show));
+        eye.style.opacity = show ? "1" : "0.75";
+      });
+      wrap.append(eye);
+      return wrap;
+    };
+
+    const apiBaseInput = noAutofill(mkInput("", "https://api.deepseek.com/v1"));
+    const apiKeyInput = noAutofill(mkInput("", "留空/保持掩码则不修改"), "new-password");
+    apiKeyInput.type = "password";
+    const modelSelect = h("select", {
+      width: "100%", padding: "8px 28px 8px 11px", "border-radius": "10px",
+      border: `1px solid ${C.border}`, background: C.bg2, color: C.text, "font-size": "12.5px",
+    }, h("option", { value: "" }, "点击下方「刷新模型列表」拉取"));
+    modelSelect.className = "wi-select-pill";
+    const modelInput = noAutofill(mkInput("", "下拉没有时，手动输入模型名"));
+    modelSelect.addEventListener("change", () => { if (modelSelect.value) modelInput.value = modelSelect.value; });
+
+    function applySettings(s) {
+      apiBaseInput.value = s.api_base || "";
+      modelInput.value = s.model || "";
+      apiKeyInput.value = "";
+      if (s.api_key_masked) apiKeyInput.placeholder = `当前: ${s.api_key_masked}(不改则保留)`;
+      if (s.model) meta.textContent = s.model;
+      else meta.textContent = connected ? "未配置" : "需连接云端";
+    }
+    function cacheSettings(s) {
+      try { GM_setValue("settings_cache", { api_base: s.api_base || "", model: s.model || "", api_key_masked: s.api_key_masked || "" }); } catch {}
+    }
+
+    const doRefreshModels = (silentFail) =>
+      gmFetch("POST", "/api/models", {})
+        .then(({ models, current }) => {
+          modelSelect.replaceChildren(h("option", { value: "" }, `共 ${models.length} 个模型`));
+          for (const m of models) modelSelect.append(h("option", { value: m }, m));
+          if (current && models.includes(current)) modelSelect.value = current;
+          if (current) modelInput.value = current;
+          try {
+            GM_setValue("models_cache", models);
+            GM_setValue("models_cache_at", Date.now());
+          } catch {}
+          return models.length;
+        })
+        .catch((e) => { if (!silentFail) toast(e.message, true); throw e; });
+
+    const saveCfg = mkBtn("保存 LLM 配置到云端", undefined, true, () => {
+      saveCfg.disabled = true;
+      saveCfg.textContent = "保存中…";
+      gmFetch("POST", "/api/settings", {
+        api_base: apiBaseInput.value.trim(),
+        api_key: apiKeyInput.value.trim(),
+        model: modelInput.value.trim(),
+      })
+        .then((s) => {
+          apiKeyInput.value = "";
+          apiKeyInput.placeholder = s.api_key_masked ? `当前: ${s.api_key_masked}` : "";
+          const next = { api_base: apiBaseInput.value.trim(), model: modelInput.value.trim(), api_key_masked: s.api_key_masked || "" };
+          cacheSettings(next);
+          if (next.model) meta.textContent = next.model;
+          toast("LLM 配置已保存 ✓");
+          return doRefreshModels(true)
+            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
+            .catch(() => toast("模型列表拉取失败，可手动刷新", true));
+        })
+        .catch((e) => toast(e.message, true))
+        .finally(() => {
+          saveCfg.disabled = false;
+          saveCfg.textContent = "保存 LLM 配置到云端";
+        });
+    });
+
+    const refreshModels = mkBtn("刷新模型列表", () => {
+      refreshModels.disabled = true;
+      refreshModels.textContent = "拉取中…";
+      doRefreshModels(false)
+        .then((n) => toast(`已拉取 ${n} 个模型 ✓`))
+        .catch(() => {})
+        .finally(() => {
+          refreshModels.disabled = false;
+          refreshModels.textContent = "刷新模型列表";
+        });
+    });
+
+    const loadCfg = mkBtn("读取云端配置", () => {
+      loadCfg.disabled = true;
+      loadCfg.textContent = "读取中…";
+      gmFetch("GET", "/api/settings")
+        .then((s) => {
+          applySettings(s);
+          cacheSettings(s);
+          toast("已读取云端配置 ✓");
+          return doRefreshModels(true)
+            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
+            .catch(() => toast("模型列表拉取失败，可点「刷新模型列表」重试", true));
+        })
+        .catch((e) => toast(e.message, true))
+        .finally(() => {
+          loadCfg.disabled = false;
+          loadCfg.textContent = "读取云端配置";
+        });
+    });
+
+    function renderBody() {
+      bodyEl.replaceChildren();
+      if (!connected) {
+        const note = h("p", {}, "在上方「存储与同步」连接 Cloudflare 账号后，可配置云端 AI 模型，用于总结与知识库对话。");
+        note.className = "wi-sp-note";
+        bodyEl.append(note);
+        meta.textContent = "需连接云端";
+        return;
+      }
+      const grid1 = h("div", {}, field("LLM API Base", apiBaseInput), field("API Key", withEye(apiKeyInput)));
+      grid1.className = "wi-ai-grid";
+      const grid2 = h("div", { "margin-top": "10px" }, field("模型列表选择", modelSelect), field("或手动输入模型名", modelInput));
+      grid2.className = "wi-ai-grid";
+      const desc = h("p", { "margin-bottom": "10px" }, "OpenAI 兼容接口 · 密钥安全存放于你的 Cloudflare Worker KV，前端仅回显掩码。");
+      desc.className = "wi-sp-note";
+      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveCfg, refreshModels, loadCfg);
+      bodyEl.append(desc, grid1, grid2, actions);
+      const sCache = GM_getValue("settings_cache", null);
+      if (sCache) applySettings(sCache);
+      gmFetch("GET", "/api/settings")
+        .then((s) => { applySettings(s); cacheSettings(s); })
+        .catch(() => {});
+    }
+
+    function updateConnected(isConn) {
+      connected = Boolean(isConn);
+      if (!connected) {
+        meta.textContent = "需连接云端";
+      } else {
+        const sCache = GM_getValue("settings_cache", null);
+        meta.textContent = sCache?.model || "已连接";
+      }
+      if (mounted) renderBody();
+    }
+
+    details.addEventListener("toggle", () => {
+      if (!details.open) return;
+      mounted = true;
+      renderBody();
+    });
+    if (onConnectedRef) onConnectedRef(updateConnected);
+    return { element: details, updateConnected };
   }
 
   function buildLocalSettings(body, positions) {
@@ -5799,7 +6071,7 @@
       return volumes.length === 1 ? "已生成收藏备份。" : `已生成 ${volumes.length} 卷，请核对下载数量，恢复时逐卷导入。`;
     }, "正在导出…"));
     const importButton = mkBtn("从备份导入", () => file.click());
-    exportButton.classList.add("wi-local-primary");
+    exportButton.className = (exportButton.className ? exportButton.className + " " : "") + "wi-local-primary";
     const aiButton = localMode && mkBtn("打开 AI 设置", () => localMode.openSettings().catch((error) => toast(error.message, true)));
 
     async function handleBackup(action, pending) {
@@ -5828,13 +6100,24 @@
 
     const backupActions = h("div", {}, exportButton, importButton);
     backupActions.className = "wi-local-actions";
-    const badge = h("span", {}, "本机存储");
+    const badge = h("span", {}, "仅本机");
     badge.className = "wi-local-badge";
     const heading = h("div", {}, h("h2", {}, "收集箱设置"), badge);
     heading.className = "wi-local-heading";
     const groups = h("details", {}, h("summary", {}, "分组管理"), renderGroupManager(null, { compact: true }));
+    const cloudAi = localMode ? null : buildCloudAiSection();
+    const updateConnState = (info) => {
+      const isConn = info?.connected === true;
+      badge.textContent = isConn ? "已连云端" : "仅本机";
+      if (cloudAi) cloudAi.updateConnected(isConn);
+    };
     const sync = getRuntime().createStoragePanel({
-      extension: !!localMode, getInfo: () => library.info(),
+      extension: !!localMode,
+      getInfo: async () => {
+        const info = await library.info();
+        updateConnState(info);
+        return info;
+      },
       action: (name, payload) => library.action(name, payload),
       onChanged: () => { groupsLoaded = false; groupsPromise = null; savedItemsCache = null; },
       makeButton: (label, onClick, variant) => mkBtn(label,
@@ -5843,25 +6126,19 @@
     });
     const surface = h("div", {},
       sync.element,
+      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : [cloudAi.element]),
       row("本地资料", "备份收藏和分组，导入时保留已有资料。", backupActions),
       file, status,
-      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : []),
       row("面板位置", "选择收集箱打开的位置。", positions),
       groups,
     );
     surface.className = "wi-local-surface";
-    if (!localMode) {
-      const {worker, token} = $storage.get();
-      surface.append(row("原云端模式", "直接使用 Worker 收藏和对话。切换不会迁移或清空本地资料。",
-        mkBtn(worker && token ? "切回云端" : "设置原云端模式", undefined, false, () => switchLibrary(false))));
-    }
     const layout = h("div", {}, heading, surface);
     layout.className = "wi-local-settings";
     body.append(layout);
   }
 
   function buildSettingsTab(body) {
-    const { worker, token } = $storage.get();
     const positions = mkTrack();
     const positionButtons = {};
     const paintPosition = () => {
@@ -5876,228 +6153,7 @@
       positionButtons[pos] = b; positions.append(b);
     }
     paintPosition();
-    if (library) {
-      buildLocalSettings(body, positions);
-      return;
-    }
-    body.append(bento(
-      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
-        h("div", {},
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "存储模式"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "2px" }, "正在使用原 Worker 收集箱。也可以先保存在本机，按需上传。")),
-        mkBtn("切换到本地收集箱", undefined, false, () => switchLibrary(true))),
-    ));
-    body.append(bento(
-      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
-        h("div", {},
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "界面与弹出位置"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "2px" }, "深浅色自动跟随系统；可选择面板在网页居中或靠右侧悬浮")),
-        positions),
-    ));
-    const field = (labelText, input) =>
-      h("div", { "min-width": "0" },
-        h("div", { "font-size": "11.5px", "font-weight": "500", color: C.sub, "margin-bottom": "5px" }, labelText), input);
-
-    // autocomplete 属性抑制浏览器把配置项当成登录表单自动填充
-    const noAutofill = (input, kind) => {
-      input.setAttribute("autocomplete", kind || "off");
-      input.setAttribute("name", "wi-" + Math.random().toString(36).slice(2, 8));
-      return input;
-    };
-    const workerInput = noAutofill(mkInput(worker, "https://webbin.xxx.workers.dev"));
-    const tokenInput = noAutofill(mkInput(token, "部署 Worker 时设置的 TOKEN"));
-    tokenInput.type = "password";
-    const apiBaseInput = noAutofill(mkInput("", "https://api.deepseek.com/v1"));
-    const apiKeyInput = noAutofill(mkInput("", "留空/保持掩码则不修改"), "new-password");
-    apiKeyInput.type = "password";
-
-    // 密码框右侧的小眼睛:切换明文/掩码显示
-    const withEye = (input) => {
-      const wrap = h("div", { position: "relative", display: "block" }, input);
-      input.style.setProperty("padding-right", "34px");
-      const eye = h("button", {
-        position: "absolute", right: "8px", top: "50%", transform: "translateY(-50%)",
-        cursor: "pointer", "font-size": "14px", "user-select": "none",
-        "line-height": "1", "z-index": "1", opacity: "0.75", color: C.sub,
-        background: "transparent", border: "none", padding: "6px",
-      }, svgIcon("eye"));
-      eye.type = "button";
-      eye.title = "显示/隐藏";
-      eye.setAttribute("aria-label", "显示/隐藏密码");
-      eye.setAttribute("aria-pressed", "false");
-      eye.addEventListener("click", () => {
-        const show = input.type === "password";
-        input.type = show ? "text" : "password";
-        eye.replaceChildren(svgIcon(show ? "eyeOff" : "eye"));
-        eye.setAttribute("aria-pressed", String(show));
-        eye.style.opacity = show ? "1" : "0.75";
-      });
-      wrap.append(eye);
-      return wrap;
-    };
-    const modelSelect = h("select", {
-      width: "100%", padding: "8px 28px 8px 11px", "border-radius": "10px",
-      border: `1px solid ${C.border}`, background: C.bg2, color: C.text, "font-size": "12.5px",
-    }, h("option", { value: "" }, "点击下方「刷新模型列表」拉取"));
-    modelSelect.className = "wi-select-pill";
-    const modelInput = noAutofill(mkInput("", "下拉没有时,手动输入模型名"));
-    modelSelect.addEventListener("change", () => { if (modelSelect.value) modelInput.value = modelSelect.value; });
-
-    const connBadge = h("span", {
-      "font-size": "11px", "font-weight": "600", padding: "3px 9px", "border-radius": "9999px",
-      background: worker && token ? C.okSoft : C.bg2,
-      color: worker && token ? C.ok : C.muted,
-    }, worker && token ? "● 已配置" : "未配置");
-    const paintConnBadge = (ok) => {
-      const has = workerInput.value.trim() && tokenInput.value.trim();
-      connBadge.textContent = ok ? "● 已连接" : (has ? "● 已配置" : "未配置");
-      connBadge.style.setProperty("background", (ok || has) ? C.okSoft : C.bg2);
-      connBadge.style.setProperty("color", (ok || has) ? C.ok : C.muted);
-    };
-
-    const saveLocal = mkBtn("保存连接信息", undefined, true, () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      paintConnBadge(false);
-      toast("已保存连接信息 ✓");
-    });
-
-    // 一键验证 Worker 地址与 Token 是否可用
-    const testConn = mkBtn("测试连接", () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      testConn.disabled = true;
-      testConn.textContent = "测试中…";
-      gmFetch("GET", "/api/items")
-        .then(() => { paintConnBadge(true); toast("连接成功 ✓ 地址与 Token 均可用"); })
-        .catch((e) => toast("连接失败: " + e.message, true))
-        .finally(() => {
-          testConn.disabled = false;
-          testConn.textContent = "测试连接";
-        });
-    });
-
-    // 拉取模型列表并填充下拉;silentFail 时不单独弹错误,由调用方合并提示
-    const doRefreshModels = (silentFail) => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      return gmFetch("POST", "/api/models", {})
-        .then(({ models, current }) => {
-          modelSelect.replaceChildren(h("option", { value: "" }, `共 ${models.length} 个模型`));
-          for (const m of models) modelSelect.append(h("option", { value: m }, m));
-          if (current && models.includes(current)) modelSelect.value = current;
-          if (current) modelInput.value = current;
-          // 同步给对话页的模型下拉(之前只填设置页下拉,对话下拉读的缓存永远为空)
-          try {
-            GM_setValue("models_cache", models);
-            GM_setValue("models_cache_at", Date.now());
-          } catch { /* 存储满忽略 */ }
-          return models.length;
-        })
-        .catch((e) => { if (!silentFail) toast(e.message, true); throw e; });
-    };
-
-    // 云端配置回显:打开设置页先显示本地缓存,再静默拉最新(失败不打扰)
-    function applySettings(s) {
-      apiBaseInput.value = s.api_base || "";
-      modelInput.value = s.model || "";
-      apiKeyInput.value = "";
-      if (s.api_key_masked) apiKeyInput.placeholder = `当前: ${s.api_key_masked}(不改则保留)`;
-    }
-    function cacheSettings(s) {
-      try { GM_setValue("settings_cache", { api_base: s.api_base || "", model: s.model || "", api_key_masked: s.api_key_masked || "" }); } catch { /* 存储满忽略 */ }
-    }
-    const sCache = GM_getValue("settings_cache", null);
-    if (sCache) applySettings(sCache);
-    gmFetch("GET", "/api/settings")
-      .then((s) => { applySettings(s); cacheSettings(s); })
-      .catch(() => { /* 静默:网络不通时保留缓存显示 */ });
-
-    const loadCfg = mkBtn("读取云端 LLM 配置", () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      loadCfg.disabled = true;
-      loadCfg.textContent = "读取中…";
-      gmFetch("GET", "/api/settings")
-        .then((s) => {
-          applySettings(s);
-          cacheSettings(s);
-          toast("已读取云端配置 ✓"); // 先反馈配置结果,不等模型列表(可能挂到 120s 超时)
-          // 随后自动拉一次模型列表,免去每次手动刷新;失败不影响配置读取结果
-          return doRefreshModels(true)
-            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
-            .catch(() => toast("模型列表拉取失败,可点「刷新模型列表」重试", true));
-        })
-        .catch((e) => toast(e.message, true))
-        .finally(() => {
-          loadCfg.disabled = false;
-          loadCfg.textContent = "读取云端 LLM 配置";
-        });
-    });
-
-    const saveCfg = mkBtn("保存 LLM 配置到云端", undefined, true, () => {
-      $storage.set("worker", workerInput.value.trim());
-      $storage.set("token", tokenInput.value.trim());
-      saveCfg.disabled = true;
-      saveCfg.textContent = "保存中…";
-      gmFetch("POST", "/api/settings", {
-        api_base: apiBaseInput.value.trim(),
-        api_key: apiKeyInput.value.trim(),
-        model: modelInput.value.trim(),
-      })
-        .then((s) => {
-          apiKeyInput.value = "";
-          apiKeyInput.placeholder = s.api_key_masked ? `当前: ${s.api_key_masked}` : "";
-          cacheSettings(s); // 本地留档,下次打开设置页直接回显
-          toast("LLM 配置已保存 ✓");
-          return doRefreshModels(true)
-            .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
-            .catch(() => toast("模型列表拉取失败,可手动刷新", true));
-        })
-        .catch((e) => toast(e.message, true))
-        .finally(() => {
-          saveCfg.disabled = false;
-          saveCfg.textContent = "保存 LLM 配置到云端";
-        });
-    });
-
-    const refreshModels = mkBtn("刷新模型列表", () => {
-      refreshModels.disabled = true;
-      refreshModels.textContent = "拉取中…";
-      doRefreshModels(false)
-        .then((n) => toast(`已拉取 ${n} 个模型 ✓`))
-        .catch(() => {})
-        .finally(() => {
-          refreshModels.disabled = false;
-          refreshModels.textContent = "刷新模型列表";
-        });
-    });
-
-    body.append(
-      bento(
-        h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "margin-bottom": "12px" },
-          h("div", {},
-            h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "Cloudflare Worker 云端连接"),
-            h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "1px" }, "同步与存储网页正文、字幕及自定义分组")),
-          connBadge),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px" },
-          field("Worker 地址", workerInput),
-          field("鉴权 Token", withEye(tokenInput))),
-        h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveLocal, testConn, loadCfg),
-      ),
-      bento(
-        h("div", { "margin-bottom": "12px" },
-          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "LLM 模型服务与分组管理"),
-          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "1px" }, "OpenAI 兼容接口 · 密钥安全存放于服务端 KV，前端仅回显掩码")),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px" },
-          field("LLM API Base", apiBaseInput),
-          field("API Key", withEye(apiKeyInput))),
-        h("div", { display: "grid", "grid-template-columns": "repeat(2, minmax(0, 1fr))", gap: "10px", "margin-top": "10px" },
-          field("模型列表选择", modelSelect),
-          field("或手动输入模型名", modelInput)),
-        h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveCfg, refreshModels),
-        renderGroupManager()),
-    );
+    buildLocalSettings(body, positions);
   }
 
   // ---- 分组管理(设置页 & 已保存页胶囊标签云) ----
@@ -7021,16 +7077,6 @@
   }
 
   function buildChatTab(body) {
-    if (library && !localMode) {
-      body.append(h("div", { padding: "14px" }, bento(
-        h("div", { display: "flex", "align-items": "center", gap: "8px", "margin-bottom": "6px" },
-          svgIcon("sparkles", 15),
-          h("span", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "AI 知识库对话")),
-        h("div", { "font-size": "12px", color: C.sub, "line-height": "1.6" },
-          "油猴本地模式可直接收藏和导出。AI 对话请使用桌面扩展或原 Worker 收集箱。"),
-      )));
-      return;
-    }
     // 左右 14px 留白:顶栏/消息/输入区与其它 Tab 保持视觉对齐
     const root = h("div", { height: "100%", "box-sizing": "border-box", display: "flex", "flex-direction": "column", padding: "0 14px 12px" });
     body.append(root);

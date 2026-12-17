@@ -15,8 +15,12 @@ const script = runScript({
 const { docEl: root } = script;
 script.env.GM_xmlhttpRequest = (request) => {
   const path = new URL(request.url).pathname;
-  const item = { id: "ui1", title: "布局回归资料", site: "example.com", url: "https://example.com", created_at: 1, group_id: "default" };
-  const data = path === "/api/items" ? { items: [item] } : path.startsWith("/api/item/") ? item : { groups: [] };
+  const item = { id: "1".repeat(32), title: "布局回归资料", site: "example.com", url: "https://example.com", created_at: 1, group_id: "default", has_content: true };
+  const data = path === "/api/sync/info" ? { version: 1, library_id: "a".repeat(32) }
+    : path === "/api/sync/snapshot" ? { library_id: "a".repeat(32), server_time: 100, items: [item], groups: [], deleted: [] }
+    : path === "/api/items" ? { items: [item] }
+    : path.startsWith("/api/item/") ? { ...item, content: "正文内容" }
+    : { groups: [] };
   queueMicrotask(() => request.onload({ status: 200, responseText: JSON.stringify(data) }));
   return { abort() {} };
 };
