@@ -421,6 +421,81 @@
   gap: 10px;
 }
 
+[data-wi-ui] .wi-sp-config-form {
+  width: 100%;
+  margin-top: 8px;
+}
+
+[data-wi-ui] .wi-sp-field {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+[data-wi-ui] .wi-sp-field-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--local-sub);
+  line-height: 1.3;
+}
+
+[data-wi-ui] .wi-sp-input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 8px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--local-line-strong);
+  background: var(--local-surface);
+  color: var(--local-text);
+  font-size: 12.5px;
+  line-height: 1.4;
+  font-family: inherit;
+  outline: none;
+  box-shadow: var(--local-well-shadow);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+[data-wi-ui] .wi-sp-input::placeholder {
+  color: var(--local-muted);
+}
+
+[data-wi-ui] .wi-sp-input:focus-visible {
+  border-color: var(--local-primary-bg);
+  outline: 2px solid var(--local-accent-soft);
+  outline-offset: 0;
+}
+
+[data-wi-ui] .wi-sp-pwd-wrap {
+  position: relative;
+  display: block;
+}
+
+[data-wi-ui] .wi-sp-pwd {
+  padding-right: 46px;
+}
+
+[data-wi-ui] .wi-sp-eye {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: none;
+  background: transparent;
+  color: var(--local-sub);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+[data-wi-ui] .wi-sp-eye:hover {
+  color: var(--local-text);
+  background: var(--local-bg2);
+}
+
 @media (max-width: 480px) {
   [data-wi-ui] .wi-ai-grid {
     grid-template-columns: 1fr;

@@ -38,10 +38,12 @@ test("standalone install: no Worker, same library across sites, lazy startup and
   assert.equal(storage.parentElement.className, "wi-local-surface");
   assert.ok(!storage.open);
   assert.match(storage.textContent, /存储与同步/);
-  assert.doesNotMatch(other.docEl.textContent, /配置 Cloudflare/);
+  assert.doesNotMatch(other.docEl.textContent, /连接 Cloudflare/);
   storage.open = true;
   storage.fire("toggle");
-  assert.match(byText(storage, "配置 Cloudflare", "BUTTON").className, /\bwi-btn\b/);
+  assert.match(byText(storage, "连接 Cloudflare", "BUTTON").className, /\bwi-btn\b/);
+  assert.ok(findAll(storage, el => el.tagName === "INPUT" && el.getAttribute("aria-label") === "Worker 地址").length === 1);
+  assert.ok(findAll(storage, el => el.tagName === "INPUT" && el.getAttribute("aria-label") === "鉴权 Token").length === 1);
   assert.ok(!reads.some(k=>k.includes("item:") || k==="saved_items_cache_v1"));
   assert.deepEqual(network,[]);
 });

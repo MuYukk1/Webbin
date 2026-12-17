@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.10.1
+// @version      0.10.2
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -3215,7 +3215,7 @@
         h("div", { "font-size": "12px", color: C.sub, "margin-top": "2px", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" },
           `${it.site}  ·  ${primaryTag}${it.status === "archived" ? "  ·  ✅ 已归档" : ""}`),
       );
-      row.append(cb, textBlock, originIcon, moreIcon);
+      row.append(...[cb, textBlock, originIcon, moreIcon].filter(Boolean));
     }
     row.tabIndex = 0;
     row.setAttribute("aria-label", "查看详情: " + it.title);
@@ -3672,6 +3672,7 @@
     };
     const sync = getRuntime().createStoragePanel({
       extension: !!localMode,
+      inlineConfig: !localMode,
       getInfo: async () => {
         const info = await library.info();
         updateConnState(info);

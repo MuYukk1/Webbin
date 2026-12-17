@@ -149,12 +149,12 @@ console.log("设置中的折叠与动效");
   check("未展开不创建按钮", !byButton(h.root, "刷新") && h.animations.length === 0);
   h.toggle(true);
   check("展开复用 slide 动效", h.animations[0].node === h.root.children[1] && h.animations[0].name === "slide");
-  check("复用设置按钮", byButton(h.root, "移入当前账号（2）").className === "wi-btn wi-local-primary");
-  click(byButton(h.root, "移入当前账号（2）"));
+  check("复用设置按钮", byButton(h.root, "上传本地条目（2）").className === "wi-btn wi-local-primary");
+  click(byButton(h.root, "上传本地条目（2）"));
   h.toggle(false);
   check("收起时释放操作区", h.root.children.length === 1);
   h.toggle(true);
-  check("重新展开不保留之前的确认", !byButton(h.root, "确认移入") && !h.calls.length);
+  check("重新展开不保留之前的确认", !byButton(h.root, "确认上传") && !h.calls.length);
   check("反复开合不触发额外读取", h.reads === 1);
   h.state.info = { ...FULL, count: 13 };
   await h.refresh();
@@ -170,7 +170,7 @@ console.log("初始渲染与账号空间状态");
   await settle();
   check("展示条目数与分类", hasText(h.root, "12") && ["字幕", "评论", "网页", "仅链接", "其他"].every((k) => hasText(h.root, k)));
   check("标注估算不等于磁盘占用", hasText(h.root, "不等于设备实际磁盘占用"));
-  check("展示账号与仅本机数量", hasText(h.root, "账号资料 10 条") && hasText(h.root, "仅本机 2 条"));
+  check("展示云端与本机条目数量", hasText(h.root, "云端条目 10 条") && hasText(h.root, "本机条目 2 条"));
   check("展示目标地址与失败明细", hasText(h.root, "https://webbin.example.workers.dev") && hasText(h.root, "失败条目"));
   check("不包含已移除的云端迁入或自动上传开关或手动清缓存按钮",
     !byButton(h.root, "从云端迁入") && !hasText(h.root, "自动上传：") && !hasText(h.root, "清理云端本地缓存"));
@@ -192,9 +192,9 @@ console.log("移入当前账号与断开连接确认");
 {
   const h = harness({ info: FULL });
   await settle();
-  click(byButton(h.root, "移入当前账号（2）"));
-  check("点击移入前需二次确认", h.calls.length === 0 && hasText(h.root, "确认移入当前账号") && hasText(h.root, "2 条仅本机资料"));
-  click(byButton(h.root, "确认移入"));
+  click(byButton(h.root, "上传本地条目（2）"));
+  check("点击上传前需二次确认", h.calls.length === 0 && hasText(h.root, "确认上传本地条目") && hasText(h.root, "2 条本机条目"));
+  click(byButton(h.root, "确认上传"));
   await settle();
   check("确认后调用 moveToAccount", h.calls.length === 1 && h.calls[0].name === "moveToAccount" && h.calls[0].payload.ids.length === 2);
 
@@ -241,6 +241,41 @@ console.log("安全、样式与环境标识");
   await settle();
   check("扩展与脚本环境提示区分", hasText(ext.root, "后台继续同步") && hasText(h.root, "重开面板自动恢复"));
   check("未出现约定外的操作名", h.calls.every((c) => ALLOWED.has(c.name)));
+}
+
+console.log("油猴端内联 Cloudflare 配置表单");
+{
+  const calls = [];
+  const p = createStoragePanel({
+    getInfo: () => Promise.resolve({ ...FULL, connected: false, endpoint: "", accountCount: 0, localCount: 0, localIds: [] }),
+    action: (name, payload) => { calls.push({ name, payload }); return Promise.resolve(); },
+    extension: false,
+    inlineConfig: true,
+    makeButton: (label, onClick) => {
+      const b = document.createElement("button");
+      b.className = "wi-btn";
+      b.textContent = label;
+      b.addEventListener("click", onClick);
+      return b;
+    },
+    playAnim: () => {},
+  });
+  p.element.open = true;
+  p.element.fire("toggle");
+  await settle();
+  const urlInput = findAll(p.element, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "Worker 地址")[0];
+  const tokInput = findAll(p.element, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "鉴权 Token")[0];
+  check("内联表单包含 Worker 地址与鉴权 Token 输入框", Boolean(urlInput && tokInput));
+  click(byButton(p.element, "连接 Cloudflare"));
+  check("空输入时给出内联校验提示且不触发 action", calls.length === 0 && hasText(p.element, "请输入 Worker 地址"));
+  urlInput.value = "https://webbin.example.com/";
+  urlInput.fire("input");
+  tokInput.value = "my-secret-token";
+  tokInput.fire("input");
+  click(byButton(p.element, "连接 Cloudflare"));
+  await settle();
+  check("提交内联表单以规范 origin 和 token 调用 configure", calls.length === 1 && calls[0].name === "configure"
+    && calls[0].payload.endpoint === "https://webbin.example.com" && calls[0].payload.token === "my-secret-token");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

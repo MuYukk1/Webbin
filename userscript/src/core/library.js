@@ -52,7 +52,8 @@ export function createLibrary(store, transport, options = {}) {
         localToUnified: new Map(localGroups.map((g) => [g.id, g.id])),
       };
     }
-    const cloudGroups = (await store.get(acctGroupsKey(cfg.library), "json")) || [];
+    const cloudGroups = ((await store.get(acctGroupsKey(cfg.library), "json")) || [])
+      .filter((g) => g && g.id && g.id !== "default" && !g.builtin);
     const byName = new Map(cloudGroups.map((g) => [g.name, g.id]));
     const localToUnified = new Map();
     const extraLocal = [];
@@ -228,7 +229,12 @@ export function createLibrary(store, transport, options = {}) {
     if (cfg) {
       const acctMetas = await uploads.listAccountMetas(cfg.library);
       for (const m of acctMetas) {
-        const k = kinds.includes(m.kind) ? m.kind : (!m.has_content ? "link" : m.type === "web" ? "web" : "other");
+        const inferred = !m.has_content ? "link"
+          : m.type === "web" ? "web"
+          : m.type === "bilibili" && /评论/.test(m.title || "") ? "comments"
+          : m.type === "bilibili" && /字幕/.test(m.title || "") ? "subtitle"
+          : "other";
+        const k = kinds.includes(m.kind) ? m.kind : inferred;
         const data = byKind[k] ??= { count: 0, bytes: 0 };
         data.count++;
         const sz = m.content_cached ? (m.bytes || 0) : jsonSize(m);

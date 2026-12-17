@@ -110,6 +110,7 @@ cb.fire("change");
 check("勾选后批量操作栏自动浮现", batchBar()?.style.all().display === "flex");
 click(byButton("List"));
 check("切换紧凑列表并持久化", list().style.all().display === "flex" && script.store.saved_list_view_v1 === "list");
+check("列表视图同步条目不渲染 null 文本", !list().textContent.includes("null"));
 check("List 按钮激活态高亮且 Grid 为透明", byButton("List")._attrs["aria-pressed"] === "true" && byButton("Grid")._attrs["aria-pressed"] === "false" && byButton("List").style.all().background !== "transparent" && byButton("Grid").style.all().background === "transparent");
 check("切视图保留选择", findAll(list(), (e) => e.type === "checkbox")[0].checked);
 click(tabButton(root, "设置"));

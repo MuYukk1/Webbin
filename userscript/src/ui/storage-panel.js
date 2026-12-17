@@ -16,30 +16,30 @@ const ALLOWED_ACTIONS = new Set([
 const PENDING_TEXT = {
   recount: "正在重新核算…",
   configure: "正在调起外部配置…",
-  sync: "正在同步云端账号…",
-  moveToAccount: "正在移入当前账号…",
+  sync: "正在同步云端…",
+  moveToAccount: "正在上传本地条目…",
   pause: "正在暂停同步…",
   resume: "正在继续同步…",
   retry: "正在重试失败项…",
-  disconnect: "正在断开连接并清理账号缓存…",
+  disconnect: "正在断开连接并清理云端缓存…",
 };
 
 const DONE_TEXT = {
   recount: "已重新核算用量。",
   configure: "已调起外部配置。",
-  sync: "已与云端账号同步。",
-  moveToAccount: "已移入当前账号并开始同步。",
+  sync: "已与云端同步。",
+  moveToAccount: "已开始上传本地条目。",
   pause: "已暂停同步。",
   resume: "已继续同步。",
   retry: "已开始重试失败项。",
-  disconnect: "已断开连接并清理账号缓存，仅本机资料已保留。",
+  disconnect: "已断开连接并清理云端缓存，本机条目已保留。",
 };
 
 const ACTION_LABELS = {
   recount: "重新核算",
   configure: "调起外部配置",
   sync: "立即同步",
-  moveToAccount: "移入当前账号",
+  moveToAccount: "上传本地条目",
   pause: "暂停同步",
   resume: "继续同步",
   retry: "重试失败项",
@@ -99,12 +99,13 @@ function safeEndpoint(value) {
   }
 }
 
-export function createStoragePanel({ getInfo, action, extension, makeButton, playAnim, onChanged } = {}) {
+export function createStoragePanel({ getInfo, action, extension, inlineConfig, makeButton, playAnim, onChanged } = {}) {
   if (typeof getInfo !== "function") throw new TypeError("createStoragePanel 需要 getInfo 函数");
   if (typeof action !== "function") throw new TypeError("createStoragePanel 需要 action 函数");
   const doc = globalThis.document;
   if (!doc || typeof doc.createElement !== "function") throw new TypeError("createStoragePanel 需要浏览器 DOM 环境");
   const isExtension = extension === true;
+  const useInlineConfig = inlineConfig === true && !isExtension;
 
   let info = null;
   let loadError = "";
@@ -113,6 +114,9 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
   let notice = null;
   let pendingConfirm = null;
   let readSeq = 0;
+  let draftEndpoint = null;
+  let draftToken = "";
+  let showToken = false;
 
   const el = (tag, attrs, ...children) => {
     const node = doc.createElement(tag);
@@ -208,20 +212,32 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     }
     busy = name;
     pendingConfirm = null;
-    notice = { text: PENDING_TEXT[name], isError: false };
+    notice = {
+      text: name === "configure" && useInlineConfig ? "正在验证并连接 Cloudflare…" : PENDING_TEXT[name],
+      isError: false,
+    };
     render();
     return Promise.resolve()
       .then(() => action(name, info?.session && !["configure", "recount"].includes(name)
         ? { ...payload, session: info.session } : payload))
       .then(() => {
         busy = "";
-        notice = { text: DONE_TEXT[name], isError: false };
-        if (["sync", "moveToAccount", "disconnect"].includes(name)) onChanged?.();
+        if ((name === "configure" && useInlineConfig) || name === "disconnect") {
+          draftEndpoint = null;
+          draftToken = "";
+          showToken = false;
+        }
+        notice = {
+          text: name === "configure" && useInlineConfig ? "已验证并连接 Cloudflare 账号。" : DONE_TEXT[name],
+          isError: false,
+        };
+        if (["configure", "sync", "moveToAccount", "disconnect"].includes(name)) onChanged?.();
         return refresh();
       })
       .catch((error) => {
         busy = "";
-        notice = { text: `${ACTION_LABELS[name]}失败：${message(error)}`, isError: true };
+        const label = name === "configure" && useInlineConfig ? "连接 Cloudflare " : ACTION_LABELS[name];
+        notice = { text: `${label}失败：${message(error)}`, isError: true };
         render();
       });
   }
@@ -237,13 +253,13 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
   const moveSpec = (v) => ({
     name: "moveToAccount",
     payload: { ids: v.localIds, session: v.session },
-    title: "确认移入当前账号",
+    title: "确认上传本地条目",
     lines: [
-      `将把 ${v.localIds.length} 条仅本机资料（约 ${formatBytes(v.localBytes)}）移入 ${v.endpoint}。`,
-      "移入后归属该云端账号多端统一管理，同名分组会自动合并。",
+      `将把 ${v.localIds.length} 条本机条目（约 ${formatBytes(v.localBytes)}）上传到 ${v.endpoint}。`,
+      "上传后归入云端多端统一管理，同名分组会自动合并。",
       "若网络暂时异常，资料会安全保留在待同步队列中，不会丢失。",
     ],
-    confirmLabel: "确认移入",
+    confirmLabel: "确认上传",
   });
 
   const retrySpec = (v) => ({
@@ -302,14 +318,94 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
       el("p", { class: "wi-sp-note" }, `估算 ${bytes || "—"}，不等于设备实际磁盘占用。`));
   }
 
+  function inlineConfigForm(v) {
+    const endpointInput = el("input", {
+      type: "url",
+      class: "wi-sp-input",
+      autocomplete: "off",
+      name: "wi-cf-endpoint",
+      placeholder: "https://webbin.xxx.workers.dev",
+      "aria-label": "Worker 地址",
+    });
+    endpointInput.value = draftEndpoint !== null ? draftEndpoint : (v.endpoint || "");
+    endpointInput.disabled = Boolean(busy);
+    endpointInput.addEventListener("input", () => { draftEndpoint = endpointInput.value; });
+
+    const tokenInput = el("input", {
+      type: showToken ? "text" : "password",
+      class: "wi-sp-input wi-sp-pwd",
+      autocomplete: "new-password",
+      name: "wi-cf-token",
+      placeholder: v.connected ? "已保存（更换时填写）" : "部署 Worker 时设置的 TOKEN",
+      "aria-label": "鉴权 Token",
+    });
+    tokenInput.value = draftToken;
+    tokenInput.disabled = Boolean(busy);
+    tokenInput.addEventListener("input", () => { draftToken = tokenInput.value; });
+
+    const eyeBtn = el("button", {
+      type: "button",
+      class: "wi-sp-eye",
+      title: showToken ? "隐藏 Token" : "显示 Token",
+      "aria-label": showToken ? "隐藏 Token" : "显示 Token",
+      "aria-pressed": String(showToken),
+    }, showToken ? "隐藏" : "显示");
+    eyeBtn.disabled = Boolean(busy);
+    eyeBtn.addEventListener("click", (event) => {
+      if (event?.isTrusted === false) return;
+      showToken = !showToken;
+      tokenInput.type = showToken ? "text" : "password";
+      eyeBtn.textContent = showToken ? "隐藏" : "显示";
+      eyeBtn.setAttribute("aria-pressed", String(showToken));
+      eyeBtn.title = showToken ? "隐藏 Token" : "显示 Token";
+    });
+
+    const submit = () => {
+      const rawUrl = (draftEndpoint !== null ? draftEndpoint : (v.endpoint || "")).trim().replace(/\/+$/, "");
+      if (!rawUrl) {
+        notice = { text: "请输入 Worker 地址（如 https://webbin.xxx.workers.dev）", isError: true };
+        render();
+        return;
+      }
+      let target;
+      try {
+        target = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : "https://" + rawUrl);
+      } catch {
+        target = null;
+      }
+      if (!target || target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash) {
+        notice = { text: "请输入有效的 HTTPS Worker 根地址（不要带路径或查询参数）", isError: true };
+        render();
+        return;
+      }
+      const rawToken = draftToken.trim();
+      if (!rawToken) {
+        notice = { text: "请输入 Worker 鉴权 Token", isError: true };
+        render();
+        return;
+      }
+      run("configure", { endpoint: target.origin, token: rawToken });
+    };
+
+    const formGrid = el("div", { class: "wi-ai-grid wi-sp-config-form" },
+      el("div", { class: "wi-sp-field" },
+        el("span", { class: "wi-sp-field-label" }, "Worker 地址"),
+        endpointInput),
+      el("div", { class: "wi-sp-field" },
+        el("span", { class: "wi-sp-field-label" }, "鉴权 Token"),
+        el("div", { class: "wi-sp-pwd-wrap" }, tokenInput, eyeBtn)));
+
+    return { formGrid, submit };
+  }
+
   function accountRow(v) {
     const lines = [];
     const actions = el("div", { class: "wi-local-actions" });
     if (v.connected) {
       const state = v.paused ? "同步已暂停" : v.running ? "正在同步…" : "已连接 Cloudflare";
       lines.push(el("p", null, [state, v.endpoint].filter(Boolean).join(" · ")));
-      const parts = [`账号资料 ${formatCount(v.accountCount)} 条`];
-      if (v.localCount > 0) parts.push(`仅本机 ${formatCount(v.localCount)} 条`);
+      const parts = [`云端条目 ${formatCount(v.accountCount)} 条`];
+      if (v.localCount > 0) parts.push(`本机条目 ${formatCount(v.localCount)} 条`);
       if (v.pending > 0) parts.push(`待同步 ${formatCount(v.pending)} 条`);
       lines.push(el("p", null, parts.join(" · ")));
     } else {
@@ -327,15 +423,46 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     }
     if (v.warning) lines.push(el("p", { class: "wi-sp-error" }, v.warning));
 
+    if (useInlineConfig) {
+      const { formGrid, submit } = inlineConfigForm(v);
+      if (v.connected) {
+        lines.push(el("p", { class: "wi-sp-hint" },
+          "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
+      }
+      actions.className = "wi-local-actions wi-sp-upload-actions";
+      actions.append(button(v.connected ? "保存并连接" : "连接 Cloudflare", submit, {
+        variant: (!v.connected || v.localIds.length === 0) ? "primary" : undefined,
+        title: "验证 Worker 地址与 Token 并连接",
+      }));
+      if (v.connected) {
+        actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
+        if (v.localIds.length > 0) {
+          actions.append(button(`上传本地条目（${v.localIds.length}）`, () => ask(moveSpec(v)), {
+            variant: "primary",
+            title: "将本机条目上传到云端统一管理",
+          }));
+        }
+        if (v.paused) actions.append(button("继续同步", () => run("resume")));
+        else if (v.running || v.pending) actions.append(button("暂停同步", () => run("pause")));
+        if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
+        actions.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
+      }
+      return el("section", { class: "wi-local-row wi-sp-section" },
+        el("h3", null, "Cloudflare"),
+        el("div", { class: "wi-sp-upload-meta" }, ...lines),
+        formGrid,
+        actions);
+    }
+
     if (v.connected) {
       lines.push(el("p", { class: "wi-sp-hint" }, isExtension
         ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。"
         : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
       actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
       if (v.localIds.length > 0) {
-        actions.append(button(`移入当前账号（${v.localIds.length}）`, () => ask(moveSpec(v)), {
+        actions.append(button(`上传本地条目（${v.localIds.length}）`, () => ask(moveSpec(v)), {
           variant: "primary",
-          title: "将仅本机资料移入当前云端账号统一管理",
+          title: "将本机条目上传到云端统一管理",
         }));
       }
       if (v.paused) actions.append(button("继续同步", () => run("resume")));
@@ -354,12 +481,12 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
     if (!v.connected && !v.failed && !v.lastError && !v.warning) {
       return el("section", { class: "wi-local-row wi-sp-section" },
         el("div", { class: "wi-sp-head" },
-          el("div", null, el("h3", null, "Cloudflare 账号"), ...lines),
+          el("div", null, el("h3", null, "Cloudflare"), ...lines),
           actions));
     }
     actions.className = "wi-local-actions wi-sp-upload-actions";
     return el("section", { class: "wi-local-row wi-sp-section" },
-      el("h3", null, "Cloudflare 账号"),
+      el("h3", null, "Cloudflare"),
       el("div", { class: "wi-sp-upload-meta" }, ...lines),
       actions,
       v.connected ? connection : null);
@@ -404,6 +531,8 @@ export function createStoragePanel({ getInfo, action, extension, makeButton, pla
   root.addEventListener("toggle", () => {
     if (!root.open) {
       pendingConfirm = null;
+      draftToken = "";
+      showToken = false;
       body?.remove();
       body = null;
     } else if (!body) {

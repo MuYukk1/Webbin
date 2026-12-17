@@ -70,14 +70,20 @@ function setup(init = {}, opts = {}) {
   const body = () => scrollBodyOf(script.docEl);
   const selects = () => findAll(body(), (e) => e.tagName === "SELECT");
   const switchAccount = async (worker, token = "tok") => {
-    promptQueue = [worker, token];
     click(tabButton(script.docEl, "设置"));
     await settle();
     const [storage] = findAll(body(), (e) => e.className === "wi-storage-panel");
     if (!storage.open) { storage.open = true; storage.fire("toggle"); }
     await settle();
-    const btn = byText(storage, "更换账号", "BUTTON") || byText(storage, "配置 Cloudflare", "BUTTON");
-    assert.ok(btn, "设置页账号配置按钮存在");
+    const urlInput = findAll(storage, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "Worker 地址")[0];
+    const tokInput = findAll(storage, (e) => e.tagName === "INPUT" && e.getAttribute("aria-label") === "鉴权 Token")[0];
+    assert.ok(urlInput && tokInput, "设置页内联 Cloudflare 输入框存在");
+    urlInput.value = worker;
+    urlInput.fire("input");
+    tokInput.value = token;
+    tokInput.fire("input");
+    const btn = byText(storage, "保存并连接", "BUTTON") || byText(storage, "连接 Cloudflare", "BUTTON");
+    assert.ok(btn, "设置页账号连接按钮存在");
     click(btn);
     await settle();
   };
