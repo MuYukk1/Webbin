@@ -3,8 +3,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node test/routes.test.mjs && node test/chat-loop.test.mjs && node test/button-pos.test.mjs && node test/panel-tabs.test.mjs && node test/batch.test.mjs && node test/batch-ui.test.mjs && node test/saved-state.test.mjs && node --test test/update.test.mjs",
-    "build": "npm test",
+    "script:build": "node scripts/build-userscript.mjs",
+    "script:check": "node scripts/build-userscript.mjs --check",
+    "test": "node test/routes.test.mjs && node test/chat-loop.test.mjs && node test/button-pos.test.mjs && node test/panel-tabs.test.mjs && node test/batch.test.mjs && node test/batch-ui.test.mjs && node test/saved-state.test.mjs && node test/storage-panel.test.mjs && node test/sync-routes.test.mjs && node --test test/library.test.mjs test/local-mode.test.mjs test/update.test.mjs",
+    "bench:startup": "node test/bench-startup.mjs",
+    "build": "npm run script:check && npm test",
     "deploy": "wrangler deploy",
     "manifest": "node scripts/update-manifest.mjs"
   },
@@ -17,7 +20,7 @@
   "cloudflare": {
     "bindings": {
       "TOKEN": {
-        "description": "Webbin 的访问口令。请用密码管理器生成并保存一串至少 32 位的随机字符,稍后填入油猴设置。不是 Cloudflare API Token 或 AI API Key。"
+        "description": "请自行设置一个足够复杂的 Webbin 访问密码，并记住它或保存在密码管理器里。稍后在油猴设置中填入同一个密码。"
       },
       "KV": {
         "description": "保存你的收藏、分组和 AI 设置,首次自动创建。已有 Webbin 用户请沿用原 KV 绑定。"
@@ -25,6 +28,7 @@
     }
   },
   "devDependencies": {
+    "esbuild": "0.28.2",
     "wrangler": "4.157.0"
   }
 }

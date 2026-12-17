@@ -1,0 +1,81 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { runScript, byText, findAll, click, settle, tabButton } from "./button-pos.domstub.mjs";
+
+test("standalone install: no Worker, same library across sites, lazy startup and restore", async () => {
+  const storeBox = {init:{saved_items_cache_v1:{items:[{title:"legacy only"}]}}};
+  const reads = [], network = [];
+  function site(host, path) {
+    const script = runScript({storeBox, faithfulStore:true, innerWidth:390,innerHeight:844,isMobile:true,
+      title:"离线资料", href:"https://"+host+path, onRead:k=>reads.push(k)});
+    script.env.GM_xmlhttpRequest = r => { network.push(r.url); throw new Error("unexpected request"); };
+    return script;
+  }
+  const page = site("www.bilibili.com","/bangumi/play/ep23");
+  assert.ok(page.btn);
+  assert.equal(reads.length,2);
+  assert.ok(reads.every(k=>["btnX","btnY"].includes(k)));
+  page.menus[0][1]();
+  await settle();
+  click(byText(page.docEl,"保存到收集箱","BUTTON"));
+  await settle();
+  assert.equal(Object.keys(storeBox.raw).filter(k=>k.startsWith("webbin.v1.item:")).length,1);
+  reads.length = 0;
+  const other = site("example.com","/new");
+  assert.ok(reads.every(k=>["btnX","btnY"].includes(k)));
+  other.menus[0][1]();
+  click(tabButton(other.docEl,"已保存"));
+  await settle();
+  assert.match(other.docEl.textContent,/离线资料/);
+  assert.doesNotMatch(other.docEl.textContent,/legacy only/);
+  assert.ok(!reads.some(k=>k.includes("item:") || k==="saved_items_cache_v1"));
+  click(tabButton(other.docEl,"设置"));
+  await settle();
+  assert.match(other.docEl.textContent,/本地资料/);
+  assert.match(other.docEl.textContent,/导出收藏备份/);
+  const [storage] = findAll(other.docEl, el => el.className === "wi-storage-panel");
+  assert.equal(storage.tagName, "DETAILS");
+  assert.equal(storage.parentElement.className, "wi-local-surface");
+  assert.ok(!storage.open);
+  assert.match(storage.textContent, /存储与上传/);
+  assert.doesNotMatch(other.docEl.textContent, /配置 Cloudflare/);
+  storage.open = true;
+  storage.fire("toggle");
+  assert.match(byText(storage, "配置 Cloudflare", "BUTTON").className, /\bwi-btn\b/);
+  assert.ok(!reads.some(k=>k.includes("item:") || k==="saved_items_cache_v1"));
+  assert.deepEqual(network,[]);
+});
+
+test("video panel saves subtitles and nested comments separately without a Worker", async () => {
+  const page = runScript({storeBox:{},href:"https://www.bilibili.com/video/BV1234567890",title:"测试视频",
+    innerWidth:1080,innerHeight:800});
+  const calls = [];
+  const reply=(rpid,message,rcount=0)=>({rpid,member:{uname:"示例"},content:{message},rcount,ctime:1700000000});
+  const fixture = {
+    "/x/web-interface/nav":{isLogin:true,wbi_img:{
+      img_url:"https://example.com/"+"1".repeat(32)+".png",sub_url:"https://example.com/"+"2".repeat(32)+".png"}},
+    "/x/web-interface/view":{aid:23,bvid:"BV1234567890",title:"测试视频",owner:{name:"示例"},pages:[{cid:7,part:"第一集",duration:123}]},
+    "/x/player/wbi/v2":{subtitle:{subtitles:[{lan:"zh-CN",subtitle_url:"//example.org/subtitle.json"}]}},
+    "/x/v2/reply/main":{replies:[reply(1,"主楼",1)],cursor:{all_count:2,is_end:true}},
+    "/x/v2/reply/reply":{replies:[reply(2,"二楼")],page:{count:1}},
+  };
+  page.env.GM_xmlhttpRequest = request => {
+    const {pathname}=new URL(request.url);
+    calls.push(pathname);
+    const data = pathname==="/subtitle.json" ? {body:[{from:61,content:"保留时间戳"}]} :
+      {code:0,data:fixture[pathname]};
+    queueMicrotask(()=>request.onload({status:200,responseText:JSON.stringify(data)}));
+    return {abort(){}};
+  };
+  page.menus[0][1]();
+  await settle();
+  for(const label of ["保存字幕","保存评论"]) {
+    click(byText(page.docEl,label,"BUTTON"));
+    await settle();
+  }
+  const items = Object.entries(page.store).filter(([key])=>key.startsWith("webbin.v1.item:")).map(([,v])=>JSON.parse(v));
+  assert.equal(items.length,2, page.docEl.textContent.slice(-370));
+  assert.match(items.find(r=>r.kind==="subtitle").content,/\[1:01\] 保留时间戳/);
+  assert.match(items.find(r=>r.kind==="comments").content,/主楼[\s\S]+二楼/);
+  assert.ok(!calls.some(path=>path.startsWith("/api/")));
+});

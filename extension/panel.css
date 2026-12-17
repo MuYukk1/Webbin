@@ -1,0 +1,2 @@
+/* Shared styles for the extension and userscript live alongside the panel source. */
+@import "../userscript/src/ui/local.css";

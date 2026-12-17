@@ -19,6 +19,7 @@ class El {
     this.title = "";
     this.offsetParent = null;
     this._style = mkStyle(this);
+    this.classList = { add: (...names) => { this.className = [this.className, ...names].filter(Boolean).join(" "); } };
   }
   get style() { return this._style; }
   // 与浏览器一致:textContent 聚合自身文本与后代文本
@@ -99,6 +100,7 @@ export function runScript({
   innerWidth, innerHeight, storeBox,
   isMobile = false, faithfulStore = false, dropDeleteApi = false,
   href = "https://example.com/", title = "t",
+  source, onRead,
 }) {
   // storeBox:跨次加载共享的存储盒(模拟 GM 存储的持久化);
   // faithfulStore:模拟"写 null 会被序列化成字符串"的管理器(如 Greasemonkey 的 JSON 存储)
@@ -136,7 +138,8 @@ export function runScript({
   const env = {
     document,
     location: new URL(href),
-    URL, URLSearchParams, TextEncoder, TextDecoder,
+    URL, URLSearchParams, TextEncoder, TextDecoder, crypto: globalThis.crypto,
+    GM_listValues: () => Object.keys(rawStore),
     get innerWidth() { return view.w; },
     set innerWidth(v) { view.w = v; },
     get innerHeight() { return view.h; },
@@ -148,6 +151,7 @@ export function runScript({
     requestAnimationFrame: (fn) => { fn(0); return 0; },
     console,
     GM_getValue: (k, d) => {
+      onRead?.(k);
       if (!(k in rawStore)) return d;
       return faithfulStore ? JSON.parse(rawStore[k]) : rawStore[k];
     },
@@ -161,7 +165,7 @@ export function runScript({
   env.globalThis = env;
   if (dropDeleteApi) delete env.GM_deleteValue; // 模拟未授予 GM_deleteValue 的管理器
 
-  const src = fs.readFileSync(new URL("../userscript/webbin.user.js", import.meta.url), "utf8");
+  const src = source ?? fs.readFileSync(new URL("../userscript/webbin.user.js", import.meta.url), "utf8");
   const ctx = vm.createContext(env);
   vm.runInContext(src, ctx, { filename: "webbin.user.js" });
 

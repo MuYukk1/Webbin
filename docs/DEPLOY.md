@@ -3,18 +3,27 @@
 首次使用：点部署按钮 → 登录并授权 → 设置访问口令 → 部署 → 安装脚本。
 以后：维护者 push,用户运行「更新 Webbin」,都由 Cloudflare 自动构建并部署。
 
+## 本地优先版本的上传检查
+
+无云端需求可直接安装[油猴脚本](../userscript/webbin.user.js)或[本地扩展](../extension/README.md)。已配置的脚本默认保留旧路径。上传模式将新资料先保存在本机，配置项、聊天记录、浏览器登录凭据不会打包进收藏备份。
+
+1. 升级现有 Worker，保留原有 KV、口令和地址。新增的两条鉴权接口复用现有绑定，无需新建 KV。首次验证连接会在绑定的库中生成 `sync:library_id`。
+2. 在「存储与上传」中连接 Worker。若提示旧版不支持，请核对部署版本。断开再连接其他库时需重新确认自动上传和补传范围。
+3. 用一条测试收藏验证请求与返回的条目 ID，再开启自动上传或手动补传。若服务中断，暂停队列，保留本地资料，修复后重试。不要仅凭云端列表暂时没有更新就清空本机。
+4. CF KV 存在传播延迟，并发首次建库、首次建组及同一 ID 同时写入不具备强互斥保证。请先从一台设备完成首次连接。异常时先暂停并核对库标识、原记录和备份。
+
 ## 新用户：点击部署按钮之后
 
-### 1. 登录、授权并复制仓库
+### 1. 登录、授权并填写新仓库名
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2FMuYukk1%2FWebbin)
 
 1. 点击按钮。没有 Cloudflare 账号就先注册,已有账号直接登录。
-2. 按向导连接自己的 GitHub 账号。如果跳转 GitHub 授权页,授权后返回 Cloudflare。
-3. 选择在自己的 GitHub 账号下创建仓库副本,仓库名保持 `Webbin` 即可。不用先 Fork,不用手动导入仓库。
+2. 点击「新建 GitHub 连接」，完成授权后返回 Cloudflare 的「设置您的应用程序」向导。
+3. 选择自己的 Git 账号，保留预填的项目名称。如果页面单独显示 **Repository name**，也可以保留预填值。「创建专用 Git 存储库」对应英文的 **Create private Git repository**，勾选会把新仓库设为私有。GitHub 授权完成后，等点击「部署」才会创建副本。
 4. Worker 名字先保持 `webbin`。向导可以一起修改名字与配置;不要只在 CF 单独改名,否则与 `wrangler.toml` 不一致可能导致后续构建失败。
 
-这会创建用户自己的仓库和服务,不会连接作者的收藏库。官方按钮复制的仓库不一定具有 Fork 关系,以后使用本项目的更新工作流。
+如果授权后只看到已有仓库列表，请回到 README 重新打开 **Deploy to Cloudflare** 按钮，回到「设置您的应用程序」向导。[Cloudflare 官方向导示意图](https://developers.cloudflare.com/workers/platform/deploy-buttons/#what-are-deploy-to-cloudflare-buttons)
 
 ### 2. 设置一个访问口令
 
@@ -23,7 +32,7 @@
 | 字段 | 填写内容 |
 |---|---|
 | Secret 名称 | `TOKEN`,全部大写 |
-| 值 | 用密码管理器生成并保存的一串至少 32 位随机字符 |
+| 值 | 自行设置一个足够复杂的密码，并记住它或保存在密码管理器里 |
 
 这是 Webbin 的访问密码。它不是 Cloudflare 登录密码、CF API Token 或 AI API Key。稍后在油猴脚本里填相同的值。
 
@@ -41,7 +50,7 @@
 | 根目录 | 仓库根目录,保持默认 |
 | API Token | 使用 CF 自动生成的选项 |
 
-点击 **Deploy**。CF 会按 `.node-version` 使用 Node 22,安装锁定的依赖、运行测试、自动创建并绑定 KV、部署 Worker。无需创建 KV、复制 Namespace ID 或填写 GitHub Secrets。
+点击 **Deploy**。CF 会在选定的 GitHub 账号下创建仓库副本，按 `.node-version` 使用 Node 22，安装依赖、运行测试、创建并绑定 KV，最后部署 Worker。构建详情的 **Repository** 会显示生成的仓库。
 
 保持 Workers Free 计划即可使用受限免费额度;模型服务费用独立计算。不需要为此开通付费功能。
 
@@ -53,7 +62,7 @@
 https://webbin.你的子域.workers.dev
 ```
 
-复制并保存。如果 CF 首次提示设置 `workers.dev` 子域,按页面提示完成。
+复制并保存。如果在完成页没直接看到网址,进入 `webbin` Worker 页面点击顶部 **「域」**（或「概述」页里的「域」/「域名和路由」）,即可在 `workers.dev` 下查看。如果 CF 首次提示设置 `workers.dev` 子域,按页面提示完成。
 
 打开该地址,应返回含 `"app":"webbin","ok":true` 的 JSON。首页响应只确认程序能运行;真正的口令和 KV 连接在下一步测试。
 
@@ -113,7 +122,9 @@ AI 设置仍在 Webbin 面板中完成：填写 API Base 和 Key → 保存 LLM 
 
 | 现象 | 处理方式 |
 |---|---|
-| CF 找不到仓库 | 检查 GitHub App 是否获准访问自己的仓库 |
+| 刚授权 GitHub，账号下还没有 `Webbin` | 在 CF 向导选自己的 Git 账号，完成配置后点 **Deploy** 创建仓库 |
+| 授权返回后只看到已有仓库列表 | 回到 README 重新点击 **Deploy to Cloudflare**，进入创建仓库副本的向导 |
+| 点了 Deploy，构建详情仍未显示仓库 | 查看 Cloudflare 的报错，确认 **Git account** 和仓库名；若创建失败，按页面提示处理权限或重名问题 |
 | 构建缺少 TOKEN | 按上文补充 Worker 运行时 Secret,而非 Build variable |
 | 找不到 wrangler 或测试环境版本不对 | 使用 `npm ci` 和 Node 22.15+,不要跳过依赖安装;CF 构建按仓库锁文件安装 |
 | 脚本提示 Token 无效 | 核对大写 `TOKEN`、值是否相同、是否保存部署 |

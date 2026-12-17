@@ -6,6 +6,7 @@
 // 鉴权:请求头 x-token === 环境变量 TOKEN(部署前在 wrangler.toml 里修改)
 // /userscript.user.js 为公开路由(免鉴权),部署即最新,替代 jsDelivr 分发
 
+import { collection, LibraryError, newId, getGroups, groupResolver, parseKind } from "./userscript/src/core/collection.js";
 import userscriptSource from "./userscript/webbin.user.js";
 
 const JSON_HEADERS = {
@@ -36,39 +37,174 @@ function maskKey(key) {
   return key.length <= 6 ? "***" : key.slice(0, 3) + "***" + key.slice(-4);
 }
 
-function newId() {
-  return crypto.randomUUID().replace(/-/g, "");
-}
-
 async function getSettings(KV) {
   const s = await KV.get("settings", "json");
   return s || { api_base: "", api_key: "", model: "" };
 }
 
-// 自定义分组列表(KV key "groups" → [{id,name}]);默认组 id 固定 "default",不入列表、不可删改
-async function getGroups(KV) {
-  const g = await KV.get("groups", "json");
-  return Array.isArray(g) ? g : [];
+// ---- 同步接口(方案 A CF 仅后端) ----
+// 一致性边界:CF Workers KV 为最终一致性存储(读取可能短暂返回旧值,通常最长约 60s),
+// 且免费 KV 不提供原子比较交换。因此:
+//   1) library_id 存于固定 KV key,首次 GET /api/sync/info 生成后持久化,与口令/TOKEN 无关;
+//      极端并发首次请求可能各生成一次并后写覆盖,客户端应重新拉取核对。
+//   2) 同 ID 去重/冲突检测为"先读后写",无法防止并发首次写入不同内容时的后写覆盖;
+//      客户端重试必须复用同一 ID 与内容,响应丢失时先核对 info 和 GET /api/item/:id,
+//      不能因列表暂未出现就换新 ID 重传。
+//   3) 分组同样存于 KV,并发上传同名分组可能产生重复组或短暂看不到新组,顺序重试会复用同名组。
+// 不依赖 Durable Objects 等付费/额外服务,保持 Workers Free 可用。
+const LIBRARY_KEY = "sync:library_id";
+const SYNC_ID_RE = /^[a-f0-9]{32}$/;
+const SYNC_ITEM_KEYS = new Set([
+  "id", "url", "title", "site", "type", "content",
+  "created_at", "group_id", "kind", "summary", "summarized_at",
+]);
+const SYNC_MAX_URL = 4096;
+const SYNC_MAX_TITLE = 500;
+const SYNC_MAX_SITE = 255;
+const SYNC_MAX_CONTENT = 4 * 1024 * 1024;
+const SYNC_MAX_SUMMARY = 100000;
+const SYNC_MAX_GROUP_ID = 64;
+const SYNC_MAX_GROUP_NAME = 50;
+const SYNC_MAX_GROUPS = 50;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 
-function itemGroupId(it) {
-  return (it && it.group_id) || "default";
+function validateSyncItem(raw) {
+  if (!isPlainObject(raw)) return { ok: false, error: "item 必须是对象" };
+  for (const key of Object.keys(raw)) {
+    if (!SYNC_ITEM_KEYS.has(key)) return { ok: false, error: "item 含不允许的字段: " + key };
+  }
+  if (typeof raw.id !== "string" || !SYNC_ID_RE.test(raw.id)) {
+    return { ok: false, error: "item.id 不合法(需 32 位小写十六进制)" };
+  }
+  if (typeof raw.url !== "string") return { ok: false, error: "item.url 不合法" };
+  const url = raw.url.trim();
+  if (!url || url.length > SYNC_MAX_URL) return { ok: false, error: "item.url 不合法或过长" };
+  try {
+    const parsed = new URL(url);
+    if (!["http:", "https:"].includes(parsed.protocol)) return { ok: false, error: "item.url 仅支持 http/https" };
+  } catch {
+    return { ok: false, error: "item.url 不合法" };
+  }
+  if (typeof raw.title !== "string" || raw.title.length > SYNC_MAX_TITLE) {
+    return { ok: false, error: "item.title 不合法(需字符串且不超过 500 字符)" };
+  }
+  if (typeof raw.site !== "string" || !raw.site.trim() || raw.site.length > SYNC_MAX_SITE) {
+    return { ok: false, error: "item.site 不合法(需非空字符串且不超过 255 字符)" };
+  }
+  if (raw.type !== "web" && raw.type !== "bilibili") {
+    return { ok: false, error: "item.type 仅支持 web 或 bilibili" };
+  }
+  if (typeof raw.content !== "string" || raw.content.length > SYNC_MAX_CONTENT) {
+    return { ok: false, error: "item.content 不合法或超过上限" };
+  }
+  if (typeof raw.created_at !== "number" || !Number.isSafeInteger(raw.created_at) || raw.created_at < 0) {
+    return { ok: false, error: "item.created_at 不合法" };
+  }
+  if (typeof raw.group_id !== "string") return { ok: false, error: "item.group_id 不合法" };
+  const localGroupId = raw.group_id.trim();
+  if (!localGroupId || localGroupId.length > SYNC_MAX_GROUP_ID || CONTROL_CHARS_RE.test(localGroupId)) {
+    return { ok: false, error: "item.group_id 不合法" };
+  }
+  const kindRes = parseKind(raw.kind);
+  if (!kindRes.ok) return kindRes;
+  let summary = "";
+  if (raw.summary != null) {
+    if (typeof raw.summary !== "string" || raw.summary.length > SYNC_MAX_SUMMARY) {
+      return { ok: false, error: "item.summary 不合法或超过上限" };
+    }
+    summary = raw.summary;
+  }
+  let summarizedAt = 0;
+  if (raw.summarized_at != null) {
+    if (typeof raw.summarized_at !== "number" || !Number.isSafeInteger(raw.summarized_at) || raw.summarized_at < 0) {
+      return { ok: false, error: "item.summarized_at 不合法" };
+    }
+    summarizedAt = raw.summarized_at;
+  }
+  return {
+    ok: true,
+    value: {
+      id: raw.id,
+      url,
+      title: raw.title,
+      site: raw.site,
+      type: raw.type,
+      content: raw.content,
+      created_at: raw.created_at,
+      local_group_id: localGroupId,
+      kind: kindRes.value,
+      summary,
+      summarized_at: summarizedAt,
+    },
+  };
 }
 
-// 读侧归一化:分组被删除后,条目里残留的失效 group_id 按默认组解释(避免批量重写)
-function groupResolver(KV) {
-  return getGroups(KV).then((groups) => {
-    const valid = new Set(groups.map((g) => g.id));
-    return (it) => {
-      const g = itemGroupId(it);
-      return g === "default" || valid.has(g) ? g : "default";
-    };
-  });
+function parseSyncGroupName(raw, localGroupId) {
+  if (raw == null) {
+    return localGroupId === "default"
+      ? { ok: true, value: null }
+      : { ok: false, error: "非默认分组必须提供 group_name" };
+  }
+  if (typeof raw !== "string") return { ok: false, error: "group_name 不合法" };
+  const name = raw.trim();
+  if (!name) {
+    return localGroupId === "default"
+      ? { ok: true, value: null }
+      : { ok: false, error: "非默认分组必须提供 group_name" };
+  }
+  if (name === "默认" || name === "default") return { ok: true, value: null };
+  if (name.length > SYNC_MAX_GROUP_NAME) {
+    return { ok: false, error: "group_name 过长(最多 50 字符)" };
+  }
+  if (CONTROL_CHARS_RE.test(name)) return { ok: false, error: "group_name 不合法" };
+  return { ok: true, value: name };
 }
 
-async function callLLM(settings, system, user) {
+async function getLibraryId(KV) {
+  const id = await KV.get(LIBRARY_KEY);
+  return typeof id === "string" && SYNC_ID_RE.test(id) ? id : null;
+}
+
+async function getOrCreateLibraryId(KV) {
+  const existing = await getLibraryId(KV);
+  if (existing) return existing;
+  const id = newId();
+  await KV.put(LIBRARY_KEY, id);
+  return id;
+}
+
+async function resolveSyncGroup(KV, name) {
+  if (name == null) return { ok: true, id: "default" };
+  const groups = await getGroups(KV);
+  const found = groups.find((g) => g && g.name === name);
+  if (found && typeof found.id === "string" && found.id) return { ok: true, id: found.id };
+  if (groups.length >= SYNC_MAX_GROUPS) {
+    return { ok: false, error: "分组数量已达上限(50)" };
+  }
+  const id = newId();
+  groups.push({ id, name });
+  await KV.put("groups", JSON.stringify(groups));
+  return { ok: true, id };
+}
+
+function sameSyncContent(existing, incoming) {
+  return existing.id === incoming.id
+    && existing.url === incoming.url
+    && existing.title === incoming.title
+    && existing.site === incoming.site
+    && existing.type === incoming.type
+    && existing.content === incoming.content
+    && existing.created_at === incoming.created_at
+    && (existing.kind || "") === (incoming.kind || "");
+}
+
+async function callLLM(settings, system, user, requestFetch = fetch) {
   const base = settings.api_base.replace(/\/+$/, "");
-  const resp = await fetch(base + "/chat/completions", {
+  const resp = await requestFetch(base + "/chat/completions", {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -92,37 +228,13 @@ async function callLLM(settings, system, user) {
   return content;
 }
 
-async function listItems(KV) {
-  const out = [];
-  let cursor;
-  do {
-    const page = await KV.list({ prefix: "item:", cursor });
-    out.push(...page.keys.map((k) => k.name.slice(5)));
-    cursor = page.list_complete ? undefined : page.cursor;
-  } while (cursor);
-  return out;
-}
-
-async function mapLimit(values, limit, fn) {
-  const out = new Array(values.length);
-  let next = 0;
-  const workers = Array.from({ length: Math.min(limit, values.length) }, async () => {
-    while (true) {
-      const index = next++;
-      if (index >= values.length) return;
-      out[index] = await fn(values[index], index);
-    }
-  });
-  await Promise.all(workers);
-  return out;
-}
-
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return new Response(null, { headers: JSON_HEADERS });
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const KV = env.KV;
+    const requestFetch = env.fetch ?? fetch;
 
     if (path === "/") {
       return json({ app: "webbin", ok: true, hint: "服务正常,请通过油猴脚本或 PC 脚本访问" });
@@ -130,7 +242,8 @@ export default {
 
     // 油猴脚本分发(公开):版本检查与安装都指向这里,部署即最新
     if (path === "/userscript.user.js") {
-      return new Response(userscriptSource, {
+      const source = userscriptSource.replace(/^\/\/ @updateURL\s+\S+/m, "// @updateURL    /userscript.user.js");
+      return new Response(source, {
         headers: {
           "content-type": "text/javascript; charset=utf-8",
           "cache-control": "no-cache",
@@ -143,72 +256,82 @@ export default {
     const token = request.headers.get("x-token") || url.searchParams.get("token");
     if (!env.TOKEN || token !== env.TOKEN) return bad("token 无效", 401);
 
-    // ---- 保存 ----
-    if (path === "/api/save" && request.method === "POST") {
-      const body = await request.json();
-      const urlStr = String(body.url || "").trim();
-      if (!/^https?:\/\//.test(urlStr)) return bad("url 不合法");
-      // 可选 group_id:给非默认值时校验存在性,旧客户端不传则入默认组
-      let gid = "default";
-      if (body.group_id && body.group_id !== "default") {
-        const groups = await getGroups(KV);
-        if (groups.some((g) => g.id === body.group_id)) gid = body.group_id;
+    // ---- 同步:库信息(服务端生成并持久化,与口令无关) ----
+    if (path === "/api/sync/info" && request.method === "GET") {
+      const library_id = await getOrCreateLibraryId(KV);
+      return json({ version: 1, library_id });
+    }
+
+    // ---- 同步:上传条目(保留本地 ID/创建时间,按 group_name 映射分组) ----
+    if (path === "/api/sync/items" && request.method === "POST") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return bad("请求体不是合法 JSON");
       }
-      const item = {
-        id: newId(),
-        url: urlStr,
-        title: String(body.title || urlStr).slice(0, 500),
-        site: String(body.site || new URL(urlStr).hostname),
-        type: body.type === "bilibili" ? "bilibili" : "web",
-        content: String(body.content || ""),
-        group_id: gid,
-        created_at: Date.now(),
-        summary: "",
-        summarized_at: 0,
+      if (!isPlainObject(body)) return bad("请求体必须是对象");
+      if (typeof body.library_id !== "string" || !SYNC_ID_RE.test(body.library_id)) {
+        return bad("library_id 不合法");
+      }
+      const libraryId = await getLibraryId(KV);
+      if (!libraryId || body.library_id !== libraryId) return bad("library_id 不匹配", 409);
+      const checked = validateSyncItem(body.item);
+      if (!checked.ok) return bad(checked.error);
+      const item = checked.value;
+      const groupCheck = parseSyncGroupName(body.group_name, item.local_group_id);
+      if (!groupCheck.ok) return bad(groupCheck.error);
+
+      const existing = await KV.get("item:" + item.id, "json");
+      if (existing) {
+        if (!sameSyncContent(existing, item)) return bad("同 ID 条目内容不同,拒绝覆盖", 409);
+        const resolveGroup = await groupResolver(KV);
+        return json({
+          ok: true,
+          id: item.id,
+          library_id: libraryId,
+          duplicate: true,
+          group_id: resolveGroup(existing),
+        });
+      }
+
+      const groupRes = await resolveSyncGroup(KV, groupCheck.value);
+      if (!groupRes.ok) return bad(groupRes.error);
+      const record = {
+        id: item.id,
+        url: item.url,
+        title: item.title,
+        site: item.site,
+        type: item.type,
+        content: item.content,
+        group_id: groupRes.id,
+        created_at: item.created_at,
+        summary: item.summary,
+        summarized_at: item.summarized_at,
         status: "pending",
         archive: null,
       };
-      await KV.put("item:" + item.id, JSON.stringify(item));
-      // 返回完整条目:客户端本地合并进列表,规避 KV 最终一致性(最长约60s)带来的显示延迟
-      return json(item);
-    }
-
-    // ---- 列表 ----
-    if (path === "/api/items" && request.method === "GET") {
-      const ids = await listItems(KV);
-      const resolveGroup = await groupResolver(KV);
-      const full = url.searchParams.get("full") === "1";
-      const rows = await mapLimit(ids, 16, async (id) => {
-        const it = await KV.get("item:" + id, "json");
-        if (!it) return null;
-        return full ? it : {
-          id: it.id,
-          url: it.url,
-          title: it.title,
-          site: it.site,
-          type: it.type,
-          group_id: resolveGroup(it),
-          created_at: it.created_at,
-          has_summary: !!it.summary,
-          has_content: !!it.content,
-          status: it.status,
-          archive: it.archive,
-        };
+      if (item.kind !== undefined) record.kind = item.kind;
+      await KV.put("item:" + record.id, JSON.stringify(record));
+      return json({
+        ok: true,
+        id: record.id,
+        library_id: libraryId,
+        duplicate: false,
+        group_id: groupRes.id,
       });
-      const items = rows.filter(Boolean);
-      items.sort((a, b) => b.created_at - a.created_at);
-      return json({ items });
     }
 
-    // ---- 单条 ----
-    const mItem = path.match(/^\/api\/item\/([a-f0-9]+)$/);
-    if (mItem) {
-      const it = await KV.get("item:" + mItem[1], "json");
-      if (!it) return bad("条目不存在", 404);
-      if (request.method === "GET") return json(it);
-      if (request.method === "DELETE") {
-        await KV.delete("item:" + mItem[1]);
-        return json({ ok: true });
+    // 安装脚本、扩展和 Worker 共用收藏语义。鉴权只在服务入口处理。
+    if (/^\/api\/(?:save|items|item\/[a-f0-9]+|groups|group\/assign|kb\/metadata)$/.test(path)) {
+      try {
+        const body = request.method === "POST" ? await request.json() : {};
+        const result = await collection(KV, request.method, path, body || {}, url.searchParams);
+        if (result !== undefined) return json(result);
+      } catch (error) {
+        if (error instanceof LibraryError) return bad(error.message, error.status);
+        if (error instanceof SyntaxError) return bad("请求体不是合法 JSON");
+        throw error;
       }
     }
 
@@ -222,7 +345,7 @@ export default {
         const settings = await getSettings(KV);
         if (!settings.api_base || !settings.api_key || !settings.model)
           return bad("请先在设置中配置 api_base / api_key / model");
-        const summary = await callLLM(settings, SUMMARY_PROMPT, `标题:${it.title}\n\n${it.content}`);
+        const summary = await callLLM(settings, SUMMARY_PROMPT, `标题:${it.title}\n\n${it.content}`, requestFetch);
         it.summary = summary;
         it.summarized_at = Date.now();
         await KV.put("item:" + id, JSON.stringify(it));
@@ -245,88 +368,6 @@ export default {
       }
       await KV.put("item:" + body.id, JSON.stringify(it));
       return json({ ok: true });
-    }
-
-    // ---- 分组管理 ----
-    if (path === "/api/groups" && request.method === "GET") {
-      return json({ groups: [{ id: "default", name: "默认", builtin: true }, ...await getGroups(KV)] });
-    }
-    if (path === "/api/groups" && request.method === "POST") {
-      const body = await request.json();
-      const groups = await getGroups(KV);
-      const name = String(body.name || "").trim().slice(0, 50);
-      if (body.action === "create") {
-        if (!name) return bad("分组名不能为空");
-        if (name === "默认") return bad("不能使用保留名「默认」");
-        if (groups.length >= 50) return bad("分组数量已达上限(50)");
-        if (groups.some((g) => g.name === name)) return bad("分组名已存在");
-        groups.push({ id: newId(), name });
-        await KV.put("groups", JSON.stringify(groups));
-        return json({ ok: true });
-      }
-      if (body.action === "rename") {
-        const g = groups.find((x) => x.id === body.id);
-        if (!g) return bad("分组不存在");
-        if (!name || name === "默认" || (name !== g.name && groups.some((x) => x.name === name)))
-          return bad("分组名不可用");
-        g.name = name;
-        await KV.put("groups", JSON.stringify(groups));
-        return json({ ok: true });
-      }
-      if (body.action === "delete") {
-        // 资料保留原 group_id,读取时按默认组解释,避免批量重写
-        const next = groups.filter((x) => x.id !== body.id);
-        if (next.length === groups.length) return bad("分组不存在");
-        await KV.put("groups", JSON.stringify(next));
-        return json({ ok: true });
-      }
-      return bad("未知操作");
-    }
-
-    // 批量移动资料到分组(旧条目缺 group_id 视为默认组,此处显式写入)
-    if (path === "/api/group/assign" && request.method === "POST") {
-      const body = await request.json();
-      const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === "string") : [];
-      if (!ids.length || ids.length > 200) return bad("ids 不合法(1~200 条)");
-      const groups = await getGroups(KV);
-      const gid = body.group_id === "default" ? "default" : (groups.find((g) => g.id === body.group_id) || {}).id;
-      if (!gid) return bad("目标分组不存在");
-      let ok = 0, fail = 0;
-      for (const id of ids) {
-        const it = await KV.get("item:" + id, "json");
-        if (!it) { fail++; continue; }
-        it.group_id = gid;
-        await KV.put("item:" + id, JSON.stringify(it));
-        ok++;
-      }
-      return json({ ok, fail });
-    }
-
-    // ---- 知识库检索元数据(有界分页;子请求受 Worker 限额约束,单页 ≤40 条) ----
-    if (path === "/api/kb/metadata" && request.method === "GET") {
-      const ids = (await listItems(KV)).sort(); // 按稳定 id 排序保证分页一致,客户端拿 created_at 自行排序
-      const resolveGroup = await groupResolver(KV);
-      const offset = Math.max(0, parseInt(url.searchParams.get("cursor") || "0", 10) || 0);
-      const limit = Math.min(40, Math.max(1, parseInt(url.searchParams.get("limit") || "25", 10) || 25));
-      const page = ids.slice(offset, offset + limit);
-      const items = [];
-      for (const id of page) {
-        const it = await KV.get("item:" + id, "json");
-        if (!it) continue;
-        items.push({
-          id: it.id,
-          title: it.title,
-          url: it.url,
-          site: it.site,
-          type: it.type,
-          group_id: resolveGroup(it),
-          created_at: it.created_at,
-          has_content: !!it.content,
-          summary: String(it.summary || "").slice(0, 2000),
-        });
-      }
-      const next = offset + page.length;
-      return json({ total: ids.length, items, next_cursor: next < ids.length ? String(next) : null });
     }
 
     // ---- 知识库对话代理(原生工具调用;messages 由油猴端组装,服务端只校验并转发) ----
@@ -365,7 +406,7 @@ export default {
       if (JSON.stringify(payload).length > 600000) return bad("请求过大,请缩小对话范围或开新会话");
       const base = settings.api_base.replace(/\/+$/, "");
       try {
-        const resp = await fetch(base + "/chat/completions", {
+        const resp = await requestFetch(base + "/chat/completions", {
           method: "POST",
           headers: { "content-type": "application/json", authorization: "Bearer " + settings.api_key },
           body: JSON.stringify(payload),
@@ -410,7 +451,7 @@ export default {
       if (!settings.api_base || !settings.api_key) return bad("请先保存 api_base 和 api_key");
       try {
         const base = settings.api_base.replace(/\/+$/, "");
-        const resp = await fetch(base + "/models", {
+        const resp = await requestFetch(base + "/models", {
           headers: { authorization: "Bearer " + settings.api_key },
         });
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);

@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Webbin 收集箱
 // @name:en      Webbin Saver
-// @description  保存网页正文/B站视频到自己的 Cloudflare Worker,双端 Edge 可用;B站视频可抓取字幕/评论、UP主主页按时间范围批量抓字幕、批量保存多个网址,AI 总结、分组管理与知识库对话(工具调用 Agent)、下载归档
+// @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.9.5
-// @updateURL    /userscript.user.js
+// @version      0.10.0
+// @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
 // @noframes
@@ -13,6 +13,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_listValues
 // @grant        GM_registerMenuCommand
 // @grant        GM_addStyle
 // @connect      *
@@ -22,6 +23,1389 @@
 
 (function () {
   "use strict";
+
+  const localMode = typeof WEBBIN_LOCAL === "undefined" ? null : WEBBIN_LOCAL;
+  const uiRoot = () => localMode?.root || document.documentElement;
+
+  // panel.js 是面板源码。发布文件由 npm run script:build 生成。
+  let library = localMode, runtime;
+  function getRuntime() {
+    if (runtime) return runtime;
+    runtime = loadRuntime();
+    return runtime;
+  }
+  function loadRuntime() {
+    var WebbinRuntime = (() => {
+  var __defProp = Object.defineProperty;
+  var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+  var __getOwnPropNames = Object.getOwnPropertyNames;
+  var __hasOwnProp = Object.prototype.hasOwnProperty;
+  var __export = (target, all) => {
+    for (var name in all)
+      __defProp(target, name, { get: all[name], enumerable: true });
+  };
+  var __copyProps = (to, from, except, desc) => {
+    if (from && typeof from === "object" || typeof from === "function") {
+      for (let key of __getOwnPropNames(from))
+        if (!__hasOwnProp.call(to, key) && key !== except)
+          __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+    }
+    return to;
+  };
+  var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+  // userscript/src/entry/runtime.js
+  var runtime_exports = {};
+  __export(runtime_exports, {
+    createBiliCapture: () => createBiliCapture,
+    createStoragePanel: () => createStoragePanel,
+    localCss: () => local_default,
+    openScriptLibrary: () => openScriptLibrary
+  });
+
+  // userscript/src/core/collection.js
+  var kinds = ["web", "subtitle", "comments", "link", "other"];
+  function newId() {
+    return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) => n.toString(16).padStart(2, "0")).join("");
+  }
+  async function getGroups(KV) {
+    const g = await KV.get("groups", "json");
+    return Array.isArray(g) ? g : [];
+  }
+  function itemGroupId(it) {
+    return it && it.group_id || "default";
+  }
+  function groupResolver(KV) {
+    return getGroups(KV).then((groups) => {
+      const valid = new Set(groups.map((g) => g.id));
+      return (it) => {
+        const g = itemGroupId(it);
+        return g === "default" || valid.has(g) ? g : "default";
+      };
+    });
+  }
+  async function listItems(KV) {
+    const out = [];
+    let cursor;
+    do {
+      const page = await KV.list({ prefix: "item:", cursor });
+      out.push(...page.keys.map((k) => k.name.slice(5)));
+      cursor = page.list_complete ? void 0 : page.cursor;
+    } while (cursor);
+    return out;
+  }
+  async function mapLimit(values, limit, fn) {
+    const out = new Array(values.length);
+    let next = 0;
+    const workers = Array.from({ length: Math.min(limit, values.length) }, async () => {
+      while (true) {
+        const index = next++;
+        if (index >= values.length) return;
+        out[index] = await fn(values[index], index);
+      }
+    });
+    await Promise.all(workers);
+    return out;
+  }
+  var SYNC_MAX_KIND = 32;
+  var CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
+  function parseKind(raw) {
+    if (raw == null || raw === "") return { ok: true, value: void 0 };
+    if (typeof raw !== "string") return { ok: false, error: "kind 不合法" };
+    const kind = raw.trim();
+    if (!kind) return { ok: true, value: void 0 };
+    if (kind.length > SYNC_MAX_KIND || CONTROL_CHARS_RE.test(kind)) {
+      return { ok: false, error: "kind 不合法(最多 32 字符)" };
+    }
+    return { ok: true, value: kind };
+  }
+  var LibraryError = class extends Error {
+    constructor(message2, status = 400) {
+      super(message2);
+      this.status = status;
+    }
+  };
+  function bad(message2, status) {
+    throw new LibraryError(message2, status);
+  }
+  async function collection(KV, method, path, body, params) {
+    if (path === "/api/save" && method === "POST") {
+      const kindRes = parseKind(body.kind);
+      if (!kindRes.ok) return bad(kindRes.error);
+      const urlStr = String(body.url || "").trim();
+      if (!/^https?:\/\//.test(urlStr)) return bad("url 不合法");
+      let gid = "default";
+      if (body.group_id && body.group_id !== "default") {
+        const groups = await getGroups(KV);
+        if (groups.some((g) => g.id === body.group_id)) gid = body.group_id;
+      }
+      const item = {
+        id: newId(),
+        ...kindRes.value ? { kind: kindRes.value } : {},
+        url: urlStr,
+        title: String(body.title || urlStr).slice(0, 500),
+        site: String(body.site || new URL(urlStr).hostname),
+        type: body.type === "bilibili" ? "bilibili" : "web",
+        content: String(body.content || ""),
+        group_id: gid,
+        created_at: Date.now(),
+        summary: "",
+        summarized_at: 0,
+        status: "pending",
+        archive: null
+      };
+      if (KV.insertItem) await KV.insertItem(item);
+      else await KV.put("item:" + item.id, JSON.stringify(item));
+      return item;
+    }
+    if (path === "/api/items" && method === "GET") {
+      const ids = await listItems(KV);
+      const resolveGroup = await groupResolver(KV);
+      const full = params.get("full") === "1";
+      const rows = await mapLimit(ids, 16, async (id) => {
+        if (!full && KV.metadata) {
+          const row = await KV.metadata(id);
+          return row ? { ...row, group_id: resolveGroup(row) } : null;
+        }
+        const it = await KV.get("item:" + id, "json");
+        if (!it) return null;
+        return full ? it : {
+          id: it.id,
+          url: it.url,
+          title: it.title,
+          site: it.site,
+          type: it.type,
+          ...it.kind !== void 0 ? { kind: it.kind } : {},
+          group_id: resolveGroup(it),
+          created_at: it.created_at,
+          has_summary: !!it.summary,
+          has_content: !!it.content,
+          status: it.status,
+          archive: it.archive
+        };
+      });
+      const items = rows.filter(Boolean);
+      items.sort((a, b) => b.created_at - a.created_at);
+      return { items };
+    }
+    const mItem = path.match(/^\/api\/item\/([a-f0-9]+)$/);
+    if (mItem) {
+      const it = await KV.get("item:" + mItem[1], "json");
+      if (!it) return bad("条目不存在", 404);
+      if (method === "GET") return it;
+      if (method === "DELETE") {
+        await KV.delete("item:" + mItem[1]);
+        return { ok: true };
+      }
+    }
+    if (path === "/api/groups" && method === "GET") {
+      return { groups: [{ id: "default", name: "默认", builtin: true }, ...await getGroups(KV)] };
+    }
+    if (path === "/api/groups" && method === "POST") {
+      const groups = await getGroups(KV);
+      const name = String(body.name || "").trim().slice(0, 50);
+      if (body.action === "create") {
+        if (!name) return bad("分组名不能为空");
+        if (name === "默认") return bad("不能使用保留名「默认」");
+        if (groups.length >= 50) return bad("分组数量已达上限(50)");
+        if (groups.some((g) => g.name === name)) return bad("分组名已存在");
+        groups.push({ id: newId(), name });
+        await KV.put("groups", JSON.stringify(groups));
+        return { ok: true };
+      }
+      if (body.action === "rename") {
+        const g = groups.find((x) => x.id === body.id);
+        if (!g) return bad("分组不存在");
+        if (!name || name === "默认" || name !== g.name && groups.some((x) => x.name === name))
+          return bad("分组名不可用");
+        g.name = name;
+        await KV.put("groups", JSON.stringify(groups));
+        return { ok: true };
+      }
+      if (body.action === "delete") {
+        const next = groups.filter((x) => x.id !== body.id);
+        if (next.length === groups.length) return bad("分组不存在");
+        await KV.put("groups", JSON.stringify(next));
+        return { ok: true };
+      }
+      return bad("未知操作");
+    }
+    if (path === "/api/group/assign" && method === "POST") {
+      const ids = Array.isArray(body.ids) ? body.ids.filter((x) => typeof x === "string") : [];
+      if (!ids.length || ids.length > 200) return bad("ids 不合法(1~200 条)");
+      const groups = await getGroups(KV);
+      const gid = body.group_id === "default" ? "default" : (groups.find((g) => g.id === body.group_id) || {}).id;
+      if (!gid) return bad("目标分组不存在");
+      let ok = 0, fail = 0;
+      for (const id of ids) {
+        const it = await KV.get("item:" + id, "json");
+        if (!it) {
+          fail++;
+          continue;
+        }
+        it.group_id = gid;
+        await KV.put("item:" + id, JSON.stringify(it));
+        ok++;
+      }
+      return { ok, fail };
+    }
+    if (path === "/api/kb/metadata" && method === "GET") {
+      const ids = (await listItems(KV)).sort();
+      const resolveGroup = await groupResolver(KV);
+      const offset = Math.max(0, parseInt(params.get("cursor") || "0", 10) || 0);
+      const limit = Math.min(40, Math.max(1, parseInt(params.get("limit") || "25", 10) || 25));
+      const page = ids.slice(offset, offset + limit);
+      const items = [];
+      for (const id of page) {
+        const it = await KV.get("item:" + id, "json");
+        if (!it) continue;
+        items.push({
+          id: it.id,
+          title: it.title,
+          url: it.url,
+          site: it.site,
+          type: it.type,
+          group_id: resolveGroup(it),
+          created_at: it.created_at,
+          has_content: !!it.content,
+          summary: String(it.summary || "").slice(0, 2e3)
+        });
+      }
+      const next = offset + page.length;
+      return { total: ids.length, items, next_cursor: next < ids.length ? String(next) : null };
+    }
+    return void 0;
+  }
+
+  // userscript/src/core/backup.js
+  var MAX_BYTES = 40 * 1024 * 1024;
+  var encoder = new TextEncoder();
+  var jsonSize = (value) => encoder.encode(JSON.stringify(value)).length;
+  var ID = /^[0-9a-f]{32}$/i;
+  function isWebUrl(value) {
+    try {
+      return ["http:", "https:"].includes(new URL(value).protocol);
+    } catch {
+      return false;
+    }
+  }
+  function validateBackup(backup) {
+    if (backup?.format !== "webbin-local" || backup.version !== 1 || !Array.isArray(backup.items) || !Array.isArray(backup.groups) || backup.groups.length > 50) {
+      throw new Error("无法识别此备份，请选择 Webbin 本地版导出的 JSON 文件。");
+    }
+    if (jsonSize(backup) > MAX_BYTES) throw new Error("单卷备份超过 40 MiB，请拆分导入。");
+    for (const group of backup.groups) {
+      if (typeof group?.id !== "string" || !ID.test(group.id) || typeof group.name !== "string" || !group.name.trim() || group.name.length > 50 || group.name === "默认") {
+        throw new Error("备份中的分组格式无效。");
+      }
+    }
+    for (const item of backup.items) {
+      if (typeof item?.id !== "string" || !ID.test(item.id) || typeof item.url !== "string" || !isWebUrl(item.url) || typeof item.title !== "string" || typeof item.content !== "string" || !["web", "bilibili"].includes(item.type) || !Number.isFinite(item.created_at)) {
+        throw new Error("备份中的收藏条目格式无效。");
+      }
+    }
+  }
+  function mapGroups(existing, imported) {
+    const groups = existing.slice(), ids = new Map(groups.map((g) => [g.id, g.id]));
+    for (const { id, name } of imported) {
+      const match = groups.find((g) => g.id === id || g.name === name);
+      if (match) {
+        if (match.id === id && match.name !== name) throw new Error("同 ID 分组名称冲突，请核对备份。");
+        ids.set(id, match.id);
+      } else {
+        if (groups.length >= 50) throw new Error("合并后超出 50 个分组上限。");
+        groups.push({ id, name });
+        ids.set(id, id);
+      }
+    }
+    return { groups, ids, groupsAdded: groups.length - existing.length };
+  }
+  function cleanItem(item, ids) {
+    const { id, url, title, content, type, created_at } = item;
+    return {
+      id,
+      url,
+      title: title.slice(0, 500),
+      content,
+      type,
+      created_at,
+      ...kinds.includes(item.kind) ? { kind: item.kind } : {},
+      site: new URL(url).hostname,
+      group_id: ids.get(item.group_id) || "default",
+      summary: typeof item.summary === "string" ? item.summary : "",
+      summarized_at: Number.isFinite(item.summarized_at) ? item.summarized_at : 0,
+      status: item.status === "archived" ? "archived" : "pending",
+      archive: typeof item.archive === "string" ? item.archive : null
+    };
+  }
+  function backupVolumes(rows, groups, limit = MAX_BYTES) {
+    const base = jsonSize({ format: "webbin-local", version: 1, groups, items: [] }) + 512;
+    const volumes = [[]];
+    let size = base;
+    for (const { id, bytes } of rows) {
+      if (bytes + 1 + base > limit) throw new Error("单条资料超过备份上限，请先单独导出正文。");
+      if (size + bytes + 1 > limit) {
+        volumes.push([]);
+        size = base;
+      }
+      volumes.at(-1).push(id);
+      size += bytes + 1;
+    }
+    return volumes;
+  }
+
+  // userscript/src/core/uploads.js
+  var CONFIG = "sync:config";
+  var jobKey = (library, id) => "upload:" + library + ":" + id;
+  var receiptKey = (library, id) => "receipt:" + library + ":" + id;
+  var asJson = JSON.stringify;
+  function destination(input) {
+    const url = new URL(input.trim());
+    const testHost = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if (url.protocol !== "https:" && !(testHost && url.protocol === "http:") || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+      throw new Error("请填写 HTTPS Worker 根地址，不能包含口令、路径或查询参数。");
+    }
+    return url.origin;
+  }
+  function createUploads(store, transport, { schedule = setTimeout, now = Date.now } = {}) {
+    const config = () => store.get(CONFIG, "json");
+    let running = false, rerun = false, lastError = "", scheduledAt = Infinity;
+    const read = (key) => store.get(key, "json");
+    const save = (key, value) => store.put(key, asJson(value));
+    async function call(cfg, path, body) {
+      const { status, data } = await transport(cfg.endpoint, cfg.token, path, body);
+      if (status < 200 || status >= 300 || !data || data.error) {
+        const hint = {
+          401: "口令无效，请重新连接",
+          403: "无权上传",
+          404: "请升级 Worker 后再连接",
+          409: "资料库或条目冲突，请核对云端",
+          413: "条目超过上传限制",
+          429: "请求过多，请稍后再试"
+        };
+        const err = new Error(hint[status] || "Worker 请求失败（" + status + "）");
+        err.permanent = status > 0 && status < 500 && ![408, 429].includes(status);
+        err.pause = [401, 403, 404].includes(status);
+        throw err;
+      }
+      return data;
+    }
+    async function connect({ endpoint, token }) {
+      if (typeof token !== "string" || !token.trim()) throw new Error("请输入 Worker 口令");
+      const next = { endpoint: destination(endpoint), token: token.trim(), auto: false, paused: false, session: newId() };
+      const info = await call(next, "/api/sync/info");
+      if (info.version !== 1 || !/^[a-f0-9]{32}$/.test(info.library_id)) throw new Error("请先升级 Worker 以支持本地上传。");
+      next.library = info.library_id;
+      const previous = await config();
+      if (previous?.library === next.library && previous.endpoint === next.endpoint) {
+        next.auto = previous.auto;
+        next.paused = previous.paused;
+      }
+      await save(CONFIG, next);
+      lastError = "";
+    }
+    function pending(cfg, id) {
+      return [jobKey(cfg.library, id), asJson({ state: "pending", attempts: 0, at: 0 })];
+    }
+    async function state(rows) {
+      const cfg = await config();
+      const result = {
+        connected: !!cfg,
+        endpoint: cfg?.endpoint || "",
+        auto: !!cfg?.auto,
+        paused: !!cfg?.paused,
+        running,
+        pending: 0,
+        pendingBytes: 0,
+        failed: 0,
+        uploaded: 0,
+        lastError,
+        session: cfg?.session,
+        historyIds: [],
+        historyBytes: 0
+      };
+      if (cfg) {
+        await mapLimit(rows, 12, async (row) => {
+          if (await read(receiptKey(cfg.library, row.id))) {
+            result.uploaded++;
+            return;
+          }
+          const job = await read(jobKey(cfg.library, row.id));
+          if (!job) {
+            result.historyIds.push(row.id);
+            result.historyBytes += row.bytes;
+            return;
+          }
+          result.pending++;
+          result.pendingBytes += row.bytes;
+          if (job.state === "failed") result.failed++;
+          if (job.error && !result.lastError) result.lastError = job.error;
+        });
+      }
+      return result;
+    }
+    async function control(name, payload = {}) {
+      if (name === "configure") return connect(payload);
+      const cfg = await config();
+      if (!cfg) throw new Error("请先连接 Worker");
+      if (payload?.session && payload.session !== cfg.session) throw new Error("已更换连接，请刷新后确认。");
+      if (name === "disconnect") {
+        await store.delete(CONFIG);
+        lastError = "";
+        return;
+      }
+      if (name === "auto" || name === "pause" || name === "resume") {
+        if (name === "auto") cfg.auto = !!payload.enabled;
+        else cfg.paused = name === "pause";
+        await save(CONFIG, cfg);
+      } else if (name === "uploadAll" || name === "retry") {
+        const selected = name === "uploadAll" && Array.isArray(payload?.ids) ? new Set(payload.ids) : null;
+        const ids = await listItems(store);
+        for (const id of ids) {
+          if (selected && !selected.has(id)) continue;
+          if (await read(receiptKey(cfg.library, id))) continue;
+          const job = await read(jobKey(cfg.library, id));
+          if (!job && name === "uploadAll" || job?.state === "failed" && name === "retry") {
+            await store.put(...pending(cfg, id));
+          }
+        }
+        lastError = "";
+      } else throw new Error("未知上传操作");
+      if (!cfg.paused) kick();
+    }
+    async function drain() {
+      if (running) {
+        rerun = true;
+        return;
+      }
+      running = true;
+      let nextAt = Infinity;
+      try {
+        const cfg = await config();
+        if (!cfg || cfg.paused) return;
+        const prefix = "upload:" + cfg.library + ":";
+        let cursor;
+        do {
+          const page = await store.list({ prefix, cursor });
+          for (const { name: key } of page.keys) {
+            const job = await read(key);
+            if (!job || job.state !== "pending") continue;
+            if (job.at > now()) {
+              nextAt = Math.min(nextAt, job.at);
+              continue;
+            }
+            const id = key.slice(prefix.length);
+            const item = await read("item:" + id);
+            if (!item) {
+              await store.delete(key);
+              continue;
+            }
+            const group = (await getGroups(store)).find((g) => g.id === item.group_id);
+            const active = await config();
+            if (cfg.session !== active?.session || active.paused) return;
+            try {
+              const { id: id2, url, title, site, type, content, created_at, kind, summary, summarized_at } = item;
+              const data = await call(cfg, "/api/sync/items", {
+                library_id: cfg.library,
+                group_name: group?.name || "",
+                item: { id: id2, url, title, site, type, content, created_at, kind, summary, summarized_at, group_id: group?.id || "default" }
+              });
+              if (!data.ok || data.library_id !== cfg.library || data.id !== item.id) {
+                throw new Error("云端尚未确认该条目");
+              }
+              if (await read(key)) await store.batch([
+                [receiptKey(cfg.library, id2), asJson({ at: now() })],
+                [key, null]
+              ]);
+              lastError = "";
+            } catch (error) {
+              if (!await read(key)) continue;
+              job.attempts++;
+              job.error = lastError = error.message;
+              if (error.permanent || job.attempts >= 4) job.state = "failed";
+              else {
+                job.at = now() + 1e3 * 2 ** job.attempts;
+                nextAt = Math.min(nextAt, job.at);
+              }
+              await save(key, job);
+              if (error.pause) {
+                const current = await config();
+                if (current?.session === cfg.session) await save(CONFIG, { ...current, paused: true });
+                return;
+              }
+            }
+          }
+          cursor = page.list_complete ? void 0 : page.cursor;
+        } while (cursor);
+      } finally {
+        running = false;
+        if (rerun) {
+          rerun = false;
+          kick();
+        } else if (Number.isFinite(nextAt)) kick(Math.max(50, nextAt - now()));
+      }
+    }
+    function kick(delay = 0) {
+      if (running && !delay) {
+        rerun = true;
+        return;
+      }
+      const due = now() + delay;
+      if (scheduledAt <= due) return;
+      scheduledAt = due;
+      schedule(() => {
+        if (scheduledAt !== due) return;
+        scheduledAt = Infinity;
+        drain().catch((e) => {
+          lastError = e.message;
+        });
+      }, delay);
+    }
+    function deleteEntries(cfg, id) {
+      return [[jobKey(cfg.library, id), null], [receiptKey(cfg.library, id), null]];
+    }
+    return { config, pending, state, control, drain, kick, deleteEntries };
+  }
+
+  // userscript/src/core/library.js
+  function describe(item) {
+    const { id, url, title, site, type, created_at, group_id, status, archive } = item;
+    const kind = kinds.includes(item.kind) ? item.kind : !item.content ? "link" : type === "web" ? "web" : "other";
+    return {
+      id,
+      url,
+      title,
+      site,
+      type,
+      created_at,
+      group_id,
+      status,
+      archive,
+      kind,
+      bytes: jsonSize(item),
+      has_content: !!item.content,
+      has_summary: !!item.summary
+    };
+  }
+  function createLibrary(store, transport, options = {}) {
+    const uploads = createUploads(store, transport, options);
+    async function metadata(id, recount = false) {
+      const key = "meta:" + id;
+      const cached = !recount && await store.get(key, "json");
+      if (cached) return cached;
+      const item = await store.get("item:" + id, "json");
+      if (!item) return null;
+      const row = describe(item);
+      await store.put(key, JSON.stringify(row));
+      return row;
+    }
+    async function index(recount) {
+      const rows = await mapLimit(await listItems(store), 12, (id) => metadata(id, recount));
+      return rows.filter(Boolean);
+    }
+    async function persist(item, isNew) {
+      const cfg = isNew && await uploads.config();
+      const entries = [["meta:" + item.id, JSON.stringify(describe(item))]];
+      if (cfg?.auto) entries.push(uploads.pending(cfg, item.id));
+      entries.push(["item:" + item.id, JSON.stringify(item)]);
+      await store.batch(entries);
+      if (cfg?.auto && !cfg.paused) uploads.kick();
+    }
+    const kv = {
+      ...store,
+      metadata,
+      insertItem: (item) => persist(item, true),
+      put(key, value) {
+        return key.startsWith("item:") ? persist(JSON.parse(value), false) : store.put(key, value);
+      },
+      async delete(key) {
+        if (!key.startsWith("item:")) return store.delete(key);
+        const id = key.slice(5);
+        const entries = [[key, null], ["meta:" + id, null]];
+        const cfg = await uploads.config();
+        if (cfg) entries.push(...uploads.deleteEntries(cfg, id));
+        await store.batch(entries);
+      }
+    };
+    async function info(recount = false) {
+      const rows = await index(recount);
+      const result = { count: rows.length, bytes: 0, byKind: {}, ...await uploads.state(rows) };
+      for (const row of rows) {
+        const data = result.byKind[row.kind] ??= { count: 0, bytes: 0 };
+        data.count++;
+        data.bytes += row.bytes;
+        result.bytes += row.bytes + jsonSize(row);
+      }
+      result.bytes += jsonSize(await getGroups(store));
+      if (options.gm && result.bytes >= 5e6) {
+        result.warning = "油猴资料较多，可能影响页面加载。建议定期导出备份或配置云端上传。";
+      }
+      return result;
+    }
+    async function backupPlan() {
+      const rows = await index();
+      const groups = await getGroups(store);
+      return backupVolumes(rows, groups);
+    }
+    async function backup({ ids, part, parts } = {}) {
+      const groups = await getGroups(store);
+      const selected = ids ?? await listItems(store);
+      if (!Array.isArray(selected) || selected.some((id) => !/^[0-9a-f]{32}$/i.test(id))) throw new Error("无效备份范围");
+      const items = await mapLimit(selected, 8, (id) => store.get("item:" + id, "json"));
+      if (items.some((it) => !it)) throw new Error("备份期间资料已变动，请重试。");
+      const data = { format: "webbin-local", version: 1, items, groups, ...parts > 1 ? { part, parts } : {} };
+      if (jsonSize(data) > MAX_BYTES) throw new Error("单卷超过 40 MiB，请先单独导出超大资料。");
+      return data;
+    }
+    async function api(method, path, body) {
+      const url = new URL(path, "https://webbin.local");
+      if (url.pathname === "/api/settings" && method === "GET") return {};
+      const result = await collection(kv, method, url.pathname, body, url.searchParams);
+      if (result === void 0) throw new Error("本地脚本未配置 AI 服务，请使用扩展的 AI 设置或原云端模式。");
+      return result;
+    }
+    return {
+      kv,
+      api,
+      uploads,
+      info,
+      backupPlan,
+      backup,
+      restore: (backup2) => store.importLibrary(backup2),
+      action: (name, payload) => name === "recount" ? info(true) : uploads.control(name, payload)
+    };
+  }
+
+  // userscript/src/storage/gm.js
+  var NS = "webbin.v1.";
+  function createGMStore(gm) {
+    const store = {
+      async get(key, type) {
+        const raw = gm.get(NS + key, null);
+        return raw != null && type === "json" ? JSON.parse(raw) : raw;
+      },
+      async put(key, value) {
+        gm.set(NS + key, value);
+        if (gm.get(NS + key, null) !== value) throw new Error("本地写入未确认，请检查油猴存储空间并导出备份。");
+      },
+      async delete(key) {
+        gm.remove(NS + key);
+      },
+      async batch(entries) {
+        const previous = entries.map(([key]) => [key, gm.get(NS + key, null)]);
+        try {
+          for (const [key, value] of entries) {
+            if (value === null) await store.delete(key);
+            else await store.put(key, value);
+          }
+        } catch (error) {
+          for (const [key, value] of previous.reverse()) {
+            try {
+              value == null ? gm.remove(NS + key) : gm.set(NS + key, value);
+            } catch {
+            }
+          }
+          throw error;
+        }
+      },
+      async list({ prefix }) {
+        const keys = gm.keys().filter((k) => k.startsWith(NS + prefix)).map((k) => ({ name: k.slice(NS.length) }));
+        return { keys, list_complete: true };
+      },
+      async importLibrary(backup) {
+        validateBackup(backup);
+        const { groups, ids, groupsAdded } = mapGroups(await getGroups(store), backup.groups);
+        await store.put("groups", JSON.stringify(groups));
+        let itemsAdded = 0, itemsSkipped = 0;
+        for (const item of backup.items) {
+          const key = "item:" + item.id;
+          if (await store.get(key) !== null) {
+            itemsSkipped++;
+            continue;
+          }
+          await store.put(key, JSON.stringify(cleanItem(item, ids)));
+          itemsAdded++;
+        }
+        return { itemsAdded, itemsSkipped, groupsAdded };
+      }
+    };
+    return store;
+  }
+  function requestGM(endpoint, token, path, body) {
+    return new Promise((resolve, reject) => {
+      GM_xmlhttpRequest({
+        method: body ? "POST" : "GET",
+        url: endpoint + path,
+        headers: { "content-type": "application/json", "x-token": token },
+        anonymous: true,
+        redirect: "error",
+        timeout: 3e4,
+        data: body ? JSON.stringify(body) : void 0,
+        onload(r) {
+          if (r.finalUrl && new URL(r.finalUrl).origin !== endpoint) return reject(new Error("上传地址发生跳转"));
+          let data;
+          try {
+            data = JSON.parse(r.responseText);
+          } catch {
+            data = {};
+          }
+          resolve({ status: r.status, data });
+        },
+        onabort: () => reject(new Error("上传已取消")),
+        ontimeout: () => reject(new Error("连接超时")),
+        onerror: () => reject(new Error("无法连接 Worker"))
+      });
+    });
+  }
+
+  // userscript/src/ui/storage-panel.js
+  var KIND_LABELS = [
+    ["subtitle", "字幕"],
+    ["comments", "评论"],
+    ["web", "网页"],
+    ["link", "仅链接"],
+    ["other", "其他"]
+  ];
+  var ALLOWED_ACTIONS = /* @__PURE__ */ new Set([
+    "recount",
+    "configure",
+    "auto",
+    "uploadAll",
+    "pause",
+    "resume",
+    "retry",
+    "disconnect"
+  ]);
+  var PENDING_TEXT = {
+    recount: "正在重新核算…",
+    configure: "正在调起外部配置…",
+    auto: "正在更新自动上传…",
+    uploadAll: "正在补传历史资料…",
+    pause: "正在暂停上传…",
+    resume: "正在继续上传…",
+    retry: "正在重试失败项…",
+    disconnect: "正在断开连接…"
+  };
+  var DONE_TEXT = {
+    recount: "已重新核算用量。",
+    configure: "已调起外部配置。",
+    auto: "自动上传设置已更新。",
+    uploadAll: "已开始补传历史资料。",
+    pause: "已暂停上传。",
+    resume: "已继续上传。",
+    retry: "已开始重试失败项。",
+    disconnect: "已断开连接。"
+  };
+  var ACTION_LABELS = {
+    recount: "重新核算",
+    configure: "调起外部配置",
+    auto: "更新自动上传",
+    uploadAll: "补传历史资料",
+    pause: "暂停上传",
+    resume: "继续上传",
+    retry: "重试失败项",
+    disconnect: "断开连接"
+  };
+  function toNumber(value) {
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (typeof value === "string" && value.trim() !== "") {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : null;
+    }
+    return null;
+  }
+  function toText(value) {
+    return typeof value === "string" ? value.trim() : "";
+  }
+  function message(error) {
+    const raw = error && typeof error.message === "string" && error.message ? error.message : error;
+    const text = typeof raw === "string" ? raw : String(raw ?? "");
+    return text.trim().slice(0, 300) || "未知错误";
+  }
+  function formatCount(value) {
+    const n = toNumber(value);
+    return n == null ? "—" : String(Math.round(n));
+  }
+  function formatBytes(value) {
+    const n = toNumber(value);
+    if (n == null || n < 0) return "—";
+    if (n < 1024) return `${Math.round(n)} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let size = n / 1024;
+    let unit = 0;
+    while (size >= 1024 && unit < units.length - 1) {
+      size /= 1024;
+      unit++;
+    }
+    return `${size >= 100 ? Math.round(size) : Number(size.toFixed(1))} ${units[unit]}`;
+  }
+  function exactBytes(value) {
+    const n = toNumber(value);
+    return n == null ? "" : `${Math.round(n).toLocaleString("en-US")} 字节`;
+  }
+  function safeEndpoint(value) {
+    const raw = toText(value);
+    if (!raw) return "";
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "http:" && url.protocol !== "https:") return "已配置地址";
+      return url.origin + url.pathname.replace(/\/+$/, "");
+    } catch {
+      return /[?#@]/.test(raw) ? "已配置地址" : raw;
+    }
+  }
+  function createStoragePanel({ getInfo, action, extension, makeButton, playAnim } = {}) {
+    if (typeof getInfo !== "function") throw new TypeError("createStoragePanel 需要 getInfo 函数");
+    if (typeof action !== "function") throw new TypeError("createStoragePanel 需要 action 函数");
+    const doc = globalThis.document;
+    if (!doc || typeof doc.createElement !== "function") throw new TypeError("createStoragePanel 需要浏览器 DOM 环境");
+    const isExtension = extension === true;
+    let info = null;
+    let loadError = "";
+    let loading = true;
+    let busy = "";
+    let notice = null;
+    let pendingConfirm = null;
+    let readSeq = 0;
+    const el = (tag, attrs, ...children) => {
+      const node = doc.createElement(tag);
+      if (attrs) {
+        for (const [key, value] of Object.entries(attrs)) {
+          if (value == null || value === false) continue;
+          if (key === "class") node.className = String(value);
+          else node.setAttribute(key, value === true ? "" : String(value));
+        }
+      }
+      for (const child of children.flat()) {
+        if (child == null || child === false) continue;
+        node.append(typeof child === "string" || typeof child === "number" ? doc.createTextNode(String(child)) : child);
+      }
+      return node;
+    };
+    const root = el("details", { class: "wi-storage-panel", "data-wi-storage-panel": "1" });
+    const meta = el("span", { class: "wi-sp-meta" });
+    root.append(el("summary", null, el("span", null, "存储与上传"), meta));
+    let body = null;
+    const button = (label, onClick, options = {}) => {
+      const node = makeButton(label, (event) => {
+        if (!isExtension && event?.isTrusted === false) return;
+        if (!node.disabled) onClick();
+      }, options.variant);
+      node.type = "button";
+      if (options.variant === "primary") node.className += " wi-local-primary";
+      else if (options.variant === "danger") node.className += " wi-local-danger";
+      if (options.title) node.title = options.title;
+      if (options.pressed != null) node.setAttribute("aria-pressed", String(options.pressed));
+      node.disabled = Boolean(busy || options.disabled);
+      return node;
+    };
+    const view = () => {
+      const src = info && typeof info === "object" ? info : {};
+      const byKind = src.byKind && typeof src.byKind === "object" ? src.byKind : null;
+      return {
+        count: toNumber(src.count),
+        bytes: toNumber(src.bytes),
+        byKind,
+        pending: toNumber(src.pending),
+        pendingBytes: toNumber(src.pendingBytes),
+        historyIds: Array.isArray(src.historyIds) ? src.historyIds : [],
+        historyBytes: toNumber(src.historyBytes),
+        session: src.session,
+        failed: toNumber(src.failed),
+        uploaded: toNumber(src.uploaded),
+        connected: src.connected === true,
+        endpoint: safeEndpoint(src.endpoint),
+        auto: src.auto === true,
+        paused: src.paused === true,
+        running: src.running === true,
+        lastError: toText(src.lastError),
+        warning: toText(src.warning)
+      };
+    };
+    function refresh() {
+      const seq = ++readSeq;
+      loading = true;
+      pendingConfirm = null;
+      render();
+      let pending;
+      try {
+        pending = Promise.resolve(getInfo());
+      } catch (error) {
+        pending = Promise.reject(error);
+      }
+      return pending.then((next) => {
+        if (seq !== readSeq) return;
+        info = next && typeof next === "object" ? next : {};
+        loadError = "";
+        loading = false;
+        render();
+      }).catch((error) => {
+        if (seq !== readSeq) return;
+        loadError = `读取存储信息失败：${message(error)}`;
+        loading = false;
+        render();
+      });
+    }
+    function run(name, payload) {
+      if (busy) return Promise.resolve();
+      if (!ALLOWED_ACTIONS.has(name)) {
+        notice = { text: `不支持的操作：${name}`, isError: true };
+        render();
+        return Promise.resolve();
+      }
+      busy = name;
+      pendingConfirm = null;
+      notice = { text: PENDING_TEXT[name], isError: false };
+      render();
+      return Promise.resolve().then(() => action(name, info?.session && !["configure", "recount"].includes(name) ? { ...payload, session: info.session } : payload)).then(() => {
+        busy = "";
+        notice = { text: DONE_TEXT[name], isError: false };
+        return refresh();
+      }).catch((error) => {
+        busy = "";
+        notice = { text: `${ACTION_LABELS[name]}失败：${message(error)}`, isError: true };
+        render();
+      });
+    }
+    function ask(spec) {
+      if (busy) return;
+      pendingConfirm = spec;
+      notice = null;
+      render();
+    }
+    const uploadSpec = (v) => ({
+      name: "uploadAll",
+      payload: { ids: v.historyIds, session: v.session },
+      title: "确认补传历史资料",
+      lines: [
+        `将把 ${v.historyIds.length} 条历史资料（约 ${formatBytes(v.historyBytes)}）发送到 ${v.endpoint}。`,
+        "默认只上传开启之后新增的资料，历史补传需要你手动确认。",
+        "上传失败不影响本机资料，可稍后重试。"
+      ],
+      confirmLabel: "确认补传历史"
+    });
+    const autoOnSpec = () => ({
+      name: "auto",
+      payload: { enabled: true },
+      title: "确认开启自动上传",
+      lines: [
+        "开启后，今后新增的资料会自动上传到已连接的 Cloudflare。",
+        "历史资料不会补传，需要时请手动补传。"
+      ],
+      confirmLabel: "确认开启"
+    });
+    const retrySpec = (v) => ({
+      name: "retry",
+      payload: void 0,
+      title: "确认重试失败项",
+      lines: [
+        `将重新发送 ${formatCount(v.failed)} 条上传失败的资料。`,
+        "已经成功的条目不会重复上传。"
+      ],
+      confirmLabel: "确认重试"
+    });
+    const disconnectSpec = () => ({
+      name: "disconnect",
+      payload: void 0,
+      title: "确认断开连接",
+      lines: [
+        "断开后停止上传，本机资料全部保留。",
+        "已经上传到云端的资料不会删除。",
+        "未完成的待传任务会暂停，重新连接后可继续。"
+      ],
+      confirmLabel: "确认断开"
+    });
+    function summaryText(v) {
+      if (!info && loading) return "读取中…";
+      const parts = [`${formatCount(v.count)} 条`, formatBytes(v.bytes)];
+      if (loadError) parts.push("读取失败");
+      else if (notice?.isError) parts.push("操作失败");
+      else if (v.failed) parts.push(`${formatCount(v.failed)} 条失败`);
+      else if (v.warning || v.lastError) parts.push("有提醒");
+      else if (v.connected && v.paused) parts.push("已暂停");
+      else if (v.connected && v.pending) parts.push(`待传 ${formatCount(v.pending)} 条`);
+      else if (v.connected) parts.push("已连接");
+      return parts.join(" · ");
+    }
+    function usageRow(v) {
+      const kinds2 = KIND_LABELS.filter(([key]) => v.byKind?.[key]?.count > 0);
+      const breakdown = kinds2.map(([key, label]) => {
+        const entry = v.byKind[key];
+        return el(
+          "li",
+          null,
+          el("span", null, label),
+          el("span", null, `${formatCount(entry.count)} 条 · ${formatBytes(entry.bytes)}`)
+        );
+      });
+      const bytes = exactBytes(v.bytes);
+      return el(
+        "section",
+        { class: "wi-local-row wi-sp-section" },
+        el(
+          "div",
+          { class: "wi-sp-head" },
+          el("h3", null, "本机用量"),
+          el(
+            "div",
+            { class: "wi-local-actions" },
+            button("重新核算", () => run("recount"), { title: "按现有条目重新统计条数与字节" }),
+            button("刷新", () => refresh(), { title: "更新用量和上传进度" })
+          )
+        ),
+        breakdown.length ? el("ul", { class: "wi-sp-kinds" }, ...breakdown) : null,
+        el("p", { class: "wi-sp-note" }, `估算 ${bytes || "—"}，不等于设备实际磁盘占用。`)
+      );
+    }
+    function uploadRow(v) {
+      const lines = [];
+      const actions = el("div", { class: "wi-local-actions" });
+      if (v.connected) {
+        const state = v.paused ? "上传已暂停" : v.running ? "正在上传…" : "已连接 Cloudflare";
+        lines.push(el("p", null, [state, v.endpoint].filter(Boolean).join(" · ")));
+      } else {
+        lines.push(el("p", null, "未连接，资料只保存在本机。"));
+      }
+      if (v.connected || v.pending || v.failed || v.uploaded) {
+        const pending = v.pendingBytes ? `（约 ${formatBytes(v.pendingBytes)}）` : "";
+        lines.push(el("p", null, `已上传 ${formatCount(v.uploaded)} 条 · 待传 ${formatCount(v.pending)} 条${pending}`));
+      }
+      if (v.failed) lines.push(el("p", { class: "wi-sp-error" }, `${formatCount(v.failed)} 条上传失败，可重试。`));
+      if (v.lastError) lines.push(el("p", { class: "wi-sp-error" }, `最近错误：${v.lastError}`));
+      if (v.warning) lines.push(el("p", { class: "wi-sp-error" }, v.warning));
+      if (v.connected) {
+        lines.push(el("p", { class: "wi-sp-hint" }, "自动上传仅适用于开启后新增的资料，历史资料不会自动补传。"));
+        lines.push(el("p", { class: "wi-sp-hint" }, isExtension ? "扩展可在后台继续上传。点「刷新」查看进度。" : "关闭网页会中断上传，再次打开面板时恢复。点「刷新」查看进度。"));
+        actions.append(
+          button(v.auto ? "自动上传：已开启" : "自动上传：已关闭", () => {
+            if (v.auto) run("auto", { enabled: false });
+            else ask(autoOnSpec());
+          }, { pressed: v.auto, title: "切换今后新增资料的自动上传" }),
+          button("补传历史资料", () => ask(uploadSpec(v)), {
+            variant: "primary",
+            disabled: !v.historyIds.length,
+            title: !v.historyIds.length ? "没有未入队的历史资料" : "需要确认后才会补传历史"
+          })
+        );
+        if (v.paused) actions.append(button("继续上传", () => run("resume")));
+        else if (v.running || v.pending) actions.append(button("暂停上传", () => run("pause")));
+        if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
+      }
+      actions.append(button("配置 Cloudflare", () => run("configure"), {
+        variant: v.connected ? void 0 : "primary",
+        title: "打开连接设置"
+      }));
+      if (v.connected) actions.append(button("断开连接", () => ask(disconnectSpec()), { variant: "danger" }));
+      if (!v.connected && !v.pending && !v.failed && !v.uploaded && !v.lastError && !v.warning) {
+        return el(
+          "section",
+          { class: "wi-local-row wi-sp-section" },
+          el(
+            "div",
+            { class: "wi-sp-head" },
+            el("div", null, el("h3", null, "Cloudflare 上传"), ...lines),
+            actions
+          )
+        );
+      }
+      actions.className = "wi-local-actions wi-sp-upload-actions";
+      return el(
+        "section",
+        { class: "wi-local-row wi-sp-section" },
+        el("h3", null, "Cloudflare 上传"),
+        el("div", { class: "wi-sp-upload-meta" }, ...lines),
+        actions
+      );
+    }
+    function confirmBox() {
+      const spec = pendingConfirm;
+      return el(
+        "div",
+        { class: "wi-local-row wi-sp-confirm", role: "group", "aria-label": spec.title },
+        el("div", null, el("h3", null, spec.title), ...spec.lines.map((line) => el("p", null, line))),
+        el(
+          "div",
+          { class: "wi-local-actions" },
+          button(spec.confirmLabel, () => run(spec.name, spec.payload), {
+            variant: spec.name === "disconnect" ? "danger" : "primary"
+          }),
+          button("取消", () => {
+            pendingConfirm = null;
+            render();
+          })
+        )
+      );
+    }
+    function statusBox() {
+      const nodes = [];
+      if (loading) nodes.push(el("p", { class: "wi-sp-status", role: "status" }, "正在读取存储信息…"));
+      if (loadError) nodes.push(el("p", { class: "wi-sp-status wi-sp-error", role: "alert" }, loadError));
+      if (notice) {
+        nodes.push(el("p", {
+          class: "wi-sp-status" + (notice.isError ? " wi-sp-error" : ""),
+          role: notice.isError ? "alert" : "status"
+        }, notice.text));
+      }
+      return nodes.length ? el("div", { class: "wi-sp-status-box" }, ...nodes) : null;
+    }
+    function render() {
+      const v = view();
+      meta.textContent = summaryText(v);
+      if (!body) return;
+      body.replaceChildren(...[
+        usageRow(v),
+        uploadRow(v),
+        pendingConfirm ? confirmBox() : null,
+        statusBox()
+      ].filter(Boolean));
+    }
+    root.addEventListener("toggle", () => {
+      if (!root.open) {
+        pendingConfirm = null;
+        body?.remove();
+        body = null;
+      } else if (!body) {
+        body = el("div", { class: "wi-sp-body" });
+        root.append(body);
+        render();
+        playAnim(body, "slide");
+      }
+    });
+    refresh();
+    return { element: root, refresh };
+  }
+
+  // userscript/src/capture/bilibili.js
+  function pickSubtitle(subs) {
+    const rank = (s) => {
+      const lan = s.lan || "";
+      if (lan === "zh-CN") return 0;
+      if (lan === "ai-zh") return 1;
+      if (lan.startsWith("zh")) return 2;
+      return 3;
+    };
+    return subs.length ? subs.reduce((a, b) => rank(b) < rank(a) ? b : a) : null;
+  }
+  function lanLabel(lan) {
+    return { "zh-CN": "中文(人工)", "ai-zh": "中文(AI识别)" }[lan] || lan;
+  }
+  function fmtClock(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+    return h ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}` : `${m}:${String(ss).padStart(2, "0")}`;
+  }
+  function subtitleToLines(body) {
+    const lines = [];
+    let last = "";
+    for (const seg of body) {
+      const t = (seg.content || "").replace(/\s+/g, " ").trim();
+      if (!t || t === last) continue;
+      last = t;
+      lines.push(`[${fmtClock(seg.from)}] ${t}`);
+    }
+    return lines;
+  }
+  function fmtComment(r, idx, isTop) {
+    const uname = r.member && r.member.uname || "匿名";
+    const when = new Date((r.ctime || 0) * 1e3).toLocaleString("zh-CN", { hour12: false });
+    const out = [
+      `${isTop ? "[置顶] " : ""}#${idx} ${uname} · ${when} · 👍${r.like || 0}`,
+      (r.content && r.content.message || "").trim()
+    ];
+    const subs = r.replies || [];
+    const shown = r.fullReplies ? subs : subs.slice(0, 3);
+    for (const s of shown) {
+      out.push(`    ↳ ${s.member && s.member.uname || "?"}: ${(s.content && s.content.message || "").trim()}`);
+    }
+    if ((r.rcount || 0) > shown.length) out.push(`    (另有 ${r.rcount - shown.length} 条回复)`);
+    return out.filter((x) => x.trim()).join("\n");
+  }
+  function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
+    function biliItemHeader(v, extra) {
+      const link = "https://www.bilibili.com/video/" + v.bvid + (v.pages > 1 ? "/?p=" + v.pageIndex : "");
+      const L = [`视频: ${v.title}`, `UP主: ${v.owner || "?"}`];
+      if (v.pages > 1) L.push(`分P: ${v.pageIndex}/${v.pages} ${v.part}`.trim());
+      if (v.duration) L.push(`时长: ${fmtClock(v.duration)}`);
+      if (extra) L.push(...extra);
+      L.push(`链接: ${link}`);
+      return { text: L.join("\n"), link };
+    }
+    async function subtitle(vp) {
+      const v = await getView(vp);
+      const data = await biliApi("/x/player/wbi/v2", { aid: v.aid, bvid: v.bvid, cid: v.cid });
+      const chosen = pickSubtitle(data.subtitle && data.subtitle.subtitles || []);
+      if (!chosen) {
+        throw new Error(isGuest() ? "B站未登录:该视频没有公开 CC 字幕,AI 字幕要登录后才能获取,请登录 B 站后重试" : "该视频没有可用字幕:无 CC 字幕,B站也未生成 AI 字幕(部分视频不会生成;若画面里直接印着字幕,那是硬字幕,无法提取)");
+      }
+      const r = await gmRequest(String(chosen.subtitle_url).replace(/^\/\//, "https://"));
+      let body;
+      try {
+        body = JSON.parse(r.responseText).body || [];
+      } catch {
+        throw new Error("字幕文件解析失败");
+      }
+      const lines = subtitleToLines(body);
+      if (!lines.length) throw new Error("字幕内容为空");
+      const head = biliItemHeader(v, [`字幕: ${lanLabel(chosen.lan)} · ${lines.length} 段`]);
+      return {
+        url: head.link,
+        baseTitle: v.title,
+        suffix: "字幕",
+        kind: "subtitle",
+        stat: `已抓取字幕 ${lines.length} 段(${lanLabel(chosen.lan)})`,
+        content: head.text + "\n\n" + lines.join("\n")
+      };
+    }
+    async function fetchCommentsMain(v, maxMain) {
+      const main = [];
+      let top = null, allCount = 0, offset = "";
+      for (let i = 0; i < 10 && main.length < maxMain; i++) {
+        let data;
+        try {
+          data = await biliApi("/x/v2/reply/main", {
+            oid: v.aid,
+            type: 1,
+            mode: 3,
+            plat: 1,
+            pagination_str: JSON.stringify({ offset })
+          });
+        } catch (e) {
+          if (e.code === -352) break;
+          throw e;
+        }
+        if (data.cursor && data.cursor.all_count) allCount = data.cursor.all_count;
+        if (i === 0 && data.top && data.top.upper) top = data.top.upper;
+        const replies = data.replies || [];
+        if (!replies.length) break;
+        main.push(...replies);
+        const next = data.cursor && data.cursor.pagination_reply && data.cursor.pagination_reply.next_offset;
+        if (!next) break;
+        offset = next;
+      }
+      return { main, top, allCount, legacy: false };
+    }
+    async function fetchCommentsLegacy(v, maxMain) {
+      const main = [];
+      let allCount = 0;
+      for (let pn = 1; pn <= 10 && main.length < maxMain; pn++) {
+        const data = await biliApi("/x/v2/reply", { type: 1, oid: v.aid, sort: 2, pn, ps: 20 });
+        if (data.page && data.page.count) allCount = data.page.count;
+        const replies = data.replies || [];
+        if (!replies.length) break;
+        main.push(...replies);
+      }
+      return { main, top: null, allCount, legacy: true };
+    }
+    async function fetchReplies(v, root, onProgress) {
+      const all = [];
+      for (let pn = 1; pn <= 20; pn++) {
+        let data;
+        try {
+          data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps: 20 });
+        } catch (e) {
+          if (e.code === -352) break;
+          throw e;
+        }
+        const replies = data.replies || [];
+        if (!replies.length) break;
+        all.push(...replies);
+        const count = data.page && data.page.count || all.length;
+        if (all.length >= count) break;
+      }
+      onProgress && onProgress(all.length);
+      return all;
+    }
+    async function comments(vp, maxMain = 100, onProgress) {
+      const v = await getView(vp);
+      let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
+      if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
+      const seen = /* @__PURE__ */ new Set();
+      const uniq = [];
+      for (const r of top ? [top, ...main] : main) {
+        const id = r.rpid_str || String(r.rpid);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        uniq.push(r);
+        if (uniq.length >= maxMain) break;
+      }
+      if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
+      let replyTotal = 0;
+      const needFull = uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length);
+      for (let i = 0; i < needFull.length; i++) {
+        const r = needFull[i];
+        const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
+        if (full.length) {
+          const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
+          const extra = (r.replies || []).filter((s) => !seenSub.has(s.rpid_str || String(s.rpid)));
+          r.replies = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
+          r.fullReplies = true;
+          replyTotal += r.replies.length;
+        }
+        if (onProgress) onProgress(`楼中楼 ${i + 1}/${needFull.length}(已取 ${replyTotal} 条回复)`);
+      }
+      const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));
+      const head = biliItemHeader(v, [
+        `评论: 按热度,共 ${allCount || "?"} 条,已保存 ${uniq.length} 条` + (needFull.length ? `,含楼中楼 ${replyTotal} 条` : "(含楼中楼)") + (legacy ? ",旧接口可能不完整" : "")
+      ]);
+      return {
+        url: head.link,
+        baseTitle: v.title,
+        suffix: "热门评论",
+        kind: "comments",
+        stat: `已抓取评论 ${uniq.length}/${allCount || "?"} 条` + (needFull.length ? ` + 楼中楼 ${replyTotal} 条` : ""),
+        content: head.text + "\n\n" + blocks.join("\n\n")
+      };
+    }
+    return { subtitle, comments };
+  }
+
+  // userscript/src/ui/local.css
+  var local_default = '[data-wi-ui] .wi-local-settings {\n  --local-bg: var(--wi-bg, #fbfbfa);\n  --local-bg2: var(--wi-bg2, #efefec);\n  --local-surface: var(--wi-card, #f3f3f0);\n  --local-elevated: var(--wi-surface, #ffffff);\n  --local-line: var(--wi-border, rgba(24, 24, 27, 0.08));\n  --local-line-strong: var(--wi-border-strong, rgba(24, 24, 27, 0.14));\n  --local-text: var(--wi-text, #18181b);\n  --local-sub: var(--wi-sub, #68686f);\n  --local-muted: var(--wi-muted, #94949c);\n  --local-primary-bg: var(--wi-primary-bg, #18181b);\n  --local-primary-fg: var(--wi-primary-fg, #ffffff);\n  --local-accent: var(--wi-accent, #3b6ff5);\n  --local-accent-soft: var(--wi-accent-soft, rgba(59, 111, 245, 0.12));\n  --local-ok: var(--wi-ok, #299764);\n  --local-ok-soft: var(--wi-ok-soft, rgba(41, 151, 100, 0.14));\n  --local-danger: var(--wi-danger, #e5484d);\n  --local-danger-soft: var(--wi-danger-soft, rgba(229, 72, 77, 0.12));\n  --local-card-shadow: var(--wi-card-shadow, 0 2px 6px rgba(0, 0, 0, 0.03), 0 1px 2px rgba(0, 0, 0, 0.02));\n  --local-pill-shadow: var(--wi-pill-shadow, 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04));\n  color: var(--local-text);\n  padding: 0 0 4px;\n}\n\n@media (prefers-color-scheme: dark) {\n  [data-wi-ui] .wi-local-settings {\n    --local-bg: var(--wi-bg, #16171b);\n    --local-bg2: var(--wi-bg2, #202228);\n    --local-surface: var(--wi-card, #1c1e24);\n    --local-elevated: var(--wi-surface, #262932);\n    --local-line: var(--wi-border, rgba(255, 255, 255, 0.08));\n    --local-line-strong: var(--wi-border-strong, rgba(255, 255, 255, 0.15));\n    --local-text: var(--wi-text, #f3f4f6);\n    --local-sub: var(--wi-sub, #9ca3af);\n    --local-muted: var(--wi-muted, #6b7280);\n    --local-primary-bg: var(--wi-primary-bg, #f3f4f6);\n    --local-primary-fg: var(--wi-primary-fg, #111215);\n    --local-accent: var(--wi-accent, #5b8def);\n    --local-accent-soft: var(--wi-accent-soft, rgba(91, 141, 239, 0.14));\n    --local-ok: var(--wi-ok, #3dd68c);\n    --local-ok-soft: var(--wi-ok-soft, rgba(61, 214, 140, 0.14));\n    --local-danger: var(--wi-danger, #f2555a);\n    --local-danger-soft: var(--wi-danger-soft, rgba(242, 85, 90, 0.14));\n    --local-card-shadow: var(--wi-card-shadow, 0 2px 8px rgba(0, 0, 0, 0.24));\n    --local-pill-shadow: var(--wi-pill-shadow, 0 2px 6px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.24));\n  }\n}\n\n[data-wi-ui] .wi-local-settings :is(h2, h3, p, ul) {\n  margin: 0;\n  padding: 0;\n  border: 0;\n  background: transparent;\n  font-family: inherit;\n}\n\n[data-wi-ui] .wi-local-heading {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 0 2px;\n  margin: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-heading h2 {\n  font-size: 13.5px;\n  font-weight: 600;\n  letter-spacing: -0.01em;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-badge {\n  display: inline-flex;\n  align-items: center;\n  gap: 5px;\n  padding: 3px 9px;\n  border-radius: 9999px;\n  background: var(--local-ok-soft);\n  color: var(--local-ok);\n  font-size: 11px;\n  font-weight: 600;\n  line-height: 1.3;\n}\n\n[data-wi-ui] .wi-local-badge::before {\n  content: "";\n  width: 5px;\n  height: 5px;\n  border-radius: 50%;\n  background: currentColor;\n  flex: none;\n}\n\n[data-wi-ui] .wi-local-surface {\n  border: 1px solid var(--local-line);\n  border-radius: 18px;\n  background: var(--local-surface);\n  box-shadow: var(--local-card-shadow);\n  padding: 2px 14px;\n}\n\n[data-wi-ui] .wi-local-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px 14px;\n  padding: 12px 0;\n}\n\n[data-wi-ui] .wi-local-row + .wi-local-row,\n[data-wi-ui] .wi-local-status + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details + .wi-local-row,\n[data-wi-ui] .wi-local-surface > details:not(:first-child) {\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-local-row h3,\n[data-wi-ui] .wi-local-surface > details > summary {\n  font-size: 13px;\n  font-weight: 600;\n  color: var(--local-text);\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-local-row p,\n[data-wi-ui] .wi-local-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-local-row p {\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-local-actions {\n  display: flex;\n  flex-wrap: wrap;\n  align-items: center;\n  gap: 6px;\n}\n\n[data-wi-ui] .wi-local-row .wi-btn {\n  padding: 5px 12px;\n  font-size: 12px;\n  line-height: 1.35;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-primary {\n  background: var(--local-primary-bg) !important;\n  color: var(--local-primary-fg) !important;\n  border-color: transparent !important;\n  font-weight: 600;\n}\n\n[data-wi-ui] .wi-local-row .wi-local-danger {\n  background: var(--local-danger-soft) !important;\n  color: var(--local-danger) !important;\n  border-color: transparent !important;\n  box-shadow: none !important;\n}\n\n[data-wi-ui] .wi-local-status:empty {\n  display: none;\n}\n\n[data-wi-ui] .wi-local-status:not(:empty) {\n  padding: 0 0 10px;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary {\n  min-height: 44px;\n  display: flex;\n  align-items: center;\n  gap: 9px;\n  cursor: pointer;\n  user-select: none;\n}\n\n[data-wi-ui] .wi-local-surface > details > summary::before {\n  content: "";\n  width: 6px;\n  height: 6px;\n  border-right: 1.6px solid var(--local-sub);\n  border-bottom: 1.6px solid var(--local-sub);\n  flex: none;\n  rotate: -45deg;\n  margin-left: 1px;\n}\n\n[data-wi-ui] .wi-local-surface > details[open] > summary::before {\n  rotate: 45deg;\n}\n\n@media (prefers-reduced-motion: no-preference) {\n  [data-wi-ui] .wi-local-surface > details > summary::before {\n    transition: rotate 0.18s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.15s ease;\n  }\n}\n\n[data-wi-ui] .wi-local-surface > details > summary:hover::before {\n  border-color: var(--local-text);\n}\n\n[data-wi-ui] .wi-local-surface > details[open] {\n  padding-bottom: 12px;\n}\n\n[data-wi-ui] .wi-storage-panel > summary > :first-child {\n  flex: none;\n}\n\n[data-wi-ui] .wi-sp-meta {\n  margin-left: auto;\n  color: var(--local-sub);\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 9999px;\n  padding: 2px 9px;\n  font-size: 11px;\n  font-weight: 500;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n}\n\n[data-wi-ui] .wi-sp-body {\n  overflow-wrap: anywhere;\n  background: var(--local-bg2);\n  border: 1px solid var(--local-line);\n  border-radius: 13px;\n  padding: 11px 12px;\n  margin-top: 2px;\n}\n\n[data-wi-ui] .wi-sp-section {\n  display: block;\n  padding: 0;\n}\n\n[data-wi-ui] .wi-sp-section + .wi-sp-section {\n  margin-top: 11px;\n  padding-top: 11px;\n  border-top: 1px solid var(--local-line);\n}\n\n[data-wi-ui] .wi-sp-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  flex-wrap: wrap;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-section h3 {\n  font-size: 12.5px;\n  font-weight: 600;\n  color: var(--local-text);\n}\n\n[data-wi-ui] .wi-sp-kinds {\n  display: grid;\n  grid-template-columns: repeat(auto-fit, minmax(min(100%, 148px), 1fr));\n  gap: 6px;\n  margin: 8px 0 6px;\n  list-style: none;\n  font-size: 11.5px;\n  line-height: 1.4;\n}\n\n[data-wi-ui] .wi-sp-kinds li {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 5px 9px;\n  border-radius: 9px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line);\n  color: var(--local-text);\n  font-weight: 500;\n}\n\n[data-wi-ui] .wi-sp-kinds li > :last-child {\n  color: var(--local-sub);\n  font-weight: 400;\n  text-align: right;\n  font-variant-numeric: tabular-nums;\n}\n\n[data-wi-ui] .wi-sp-note {\n  margin-top: 4px;\n  font-size: 11px;\n  line-height: 1.45;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-meta {\n  margin-top: 5px;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n}\n\n[data-wi-ui] .wi-sp-upload-meta p {\n  margin-top: 0;\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-upload-meta .wi-sp-hint {\n  font-size: 11px;\n  color: var(--local-muted);\n}\n\n[data-wi-ui] .wi-sp-upload-actions {\n  margin-top: 9px;\n}\n\n[data-wi-ui] .wi-sp-confirm {\n  margin-top: 10px;\n  padding: 10px 12px;\n  border-radius: 12px;\n  background: var(--local-elevated);\n  border: 1px solid var(--local-line-strong);\n  box-shadow: var(--local-pill-shadow);\n  flex-direction: column;\n  align-items: stretch;\n  gap: 8px;\n}\n\n[data-wi-ui] .wi-sp-confirm p + p {\n  margin-top: 3px;\n}\n\n[data-wi-ui] .wi-sp-status-box {\n  margin-top: 8px;\n  padding-top: 8px;\n  border-top: 1px solid var(--local-line);\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n}\n\n[data-wi-ui] .wi-sp-status {\n  font-size: 11.5px;\n  line-height: 1.5;\n  color: var(--local-sub);\n}\n\n[data-wi-ui] .wi-sp-body .wi-sp-error {\n  color: var(--local-danger);\n  font-weight: 500;\n}\n\n@media (pointer: coarse) {\n  [data-wi-ui] .wi-local-row .wi-btn {\n    min-height: 44px;\n    padding: 8px 15px;\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  [data-wi-ui] .wi-local-surface > details > summary::before {\n    transition: none;\n  }\n}\n\n@media (max-width: 440px) {\n  [data-wi-ui].wi-local-panel .wi-local-header {\n    flex-wrap: wrap;\n    row-gap: 8px;\n  }\n  [data-wi-ui].wi-local-panel .wi-position-hint {\n    display: none;\n  }\n  [data-wi-ui] .wi-local-surface {\n    padding: 2px 12px;\n  }\n}\n';
+
+  // userscript/src/entry/runtime.js
+  function openScriptLibrary() {
+    const store = createGMStore({
+      get: (key, fallback) => GM_getValue(key, fallback),
+      set: (key, value) => GM_setValue(key, value),
+      remove: (key) => GM_deleteValue(key),
+      keys: () => GM_listValues()
+    });
+    const lib = createLibrary(store, requestGM, { gm: true });
+    let writes = Promise.resolve();
+    function write(run) {
+      const result = writes.then(run);
+      writes = result.catch(() => {
+      });
+      return result;
+    }
+    return {
+      ...lib,
+      resume: () => lib.uploads.kick(),
+      api(method, path, data) {
+        return method === "GET" ? writes.then(() => lib.api(method, path, data)) : write(() => lib.api(method, path, data));
+      },
+      restore: (backup) => write(() => lib.restore(backup)),
+      async action(name, payload) {
+        if (name === "configure") {
+          const { endpoint: previous } = await lib.info();
+          const endpoint = window.prompt("输入自己的 Webbin Worker 根地址（HTTPS）", previous || "https://");
+          if (!endpoint?.trim()) return;
+          const target = new URL(endpoint.trim());
+          if (target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash)
+            throw new Error("请输入 HTTPS Worker 根地址");
+          const token = window.prompt("仅向 " + target.origin + " 验证口令。连接后请另行开启自动上传。");
+          if (!token?.trim()) return;
+          return lib.action(name, { endpoint: target.origin, token });
+        }
+        return lib.action(name, payload);
+      }
+    };
+  }
+  return __toCommonJS(runtime_exports);
+})();
+
+    return WebbinRuntime;
+  }
 
   // ---------- 工具 ----------
 
@@ -62,6 +1446,7 @@
   }
 
   function gmFetch(method, path, body, opts = {}) {
+    if (library) return library.api(method, path, body, opts);
     const { worker, token } = $storage.get();
     const connectionVersion = savedConnectionVersion;
     if (!worker || !token) return Promise.reject(new Error("请先在设置中填写 Worker 地址和 Token"));
@@ -291,7 +1676,31 @@
   const CHECK_ICON_MUTED = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='${encodeURIComponent(C.muted)}' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E")`;
   const CHECK_ICON_ACTIVE = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='${encodeURIComponent(C.primaryFg)}' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E")`;
   if (typeof GM_addStyle === "function") GM_addStyle(`
-[data-wi-ui] { --wi-oklab: ; color-scheme: ${DARK ? "dark" : "light"}; }
+[data-wi-ui] {
+  --wi-oklab: ;
+  color-scheme: ${DARK ? "dark" : "light"};
+  --wi-bg: ${C.bg};
+  --wi-bg2: ${C.bg2};
+  --wi-bg3: ${C.bg3};
+  --wi-surface: ${C.surface};
+  --wi-card: ${C.card};
+  --wi-card-hover: ${C.cardHover};
+  --wi-text: ${C.text};
+  --wi-sub: ${C.sub};
+  --wi-muted: ${C.muted};
+  --wi-accent: ${C.accent};
+  --wi-accent-soft: ${C.accentSoft};
+  --wi-primary-bg: ${C.primaryBg};
+  --wi-primary-fg: ${C.primaryFg};
+  --wi-border: ${C.border};
+  --wi-border-strong: ${C.borderStrong};
+  --wi-danger: ${C.danger};
+  --wi-danger-soft: ${C.dangerSoft};
+  --wi-ok: ${C.ok};
+  --wi-ok-soft: ${C.okSoft};
+  --wi-pill-shadow: ${C.pillShadow};
+  --wi-card-shadow: ${C.cardShadow};
+}
 [data-wi-ui] *, [data-wi-ui] *::after { box-sizing: border-box; }
 [data-wi-ui] button, [data-wi-ui] input, [data-wi-ui] select, [data-wi-ui] textarea { font-family: inherit; }
 [data-wi-ui] button { border-radius: 9999px !important; }
@@ -379,16 +1788,33 @@
   let groupsCache = [DEFAULT_GROUP];
   let groupsPromise = null;
   let groupsLoaded = false;
-  let selectedSaveGroup = GM_getValue("save_group_id", "default") || "default";
-  let savedItemsCacheWorker = $storage.get().worker;
-  let savedConnectionVersion = 0;
-  const savedItemsCacheRecord = GM_getValue("saved_items_cache_v1", null);
-  let savedItemsCache = savedItemsCacheRecord && !Array.isArray(savedItemsCacheRecord)
-    && savedItemsCacheRecord.worker === savedItemsCacheWorker
-    ? savedItemsCacheRecord.items : null;
-  let savedListGroup = GM_getValue("saved_list_group_v1", "all") || "all";
-  let savedListQuery = GM_getValue("saved_list_query_v1", "") || "";
-  if (!Array.isArray(savedItemsCache)) savedItemsCache = null;
+  let selectedSaveGroup = "default", savedListGroup = "all", savedListQuery = "";
+  let savedItemsCacheWorker = "", savedConnectionVersion = 0, savedItemsCache = null;
+  let initialized = false, cachedListLoaded = false;
+  function initializePanel() {
+    if (initialized) return;
+    const {worker, token} = $storage.get();
+    if (!localMode && GM_getValue("prefer_local_v1", !(worker && token))) {
+      library = getRuntime().openScriptLibrary();
+      GM_addStyle(getRuntime().localCss);
+    }
+    savedItemsCacheWorker = worker;
+    selectedSaveGroup = GM_getValue("save_group_id", "default") || "default";
+    savedListGroup = GM_getValue("saved_list_group_v1", "all") || "all";
+    savedListQuery = GM_getValue("saved_list_query_v1", "") || "";
+    savedListView = GM_getValue("saved_list_view_v1", "grid") === "list" ? "list" : "grid";
+    upBatchState.preset = GM_getValue("up_batch_preset", "30d");
+    upBatchState.start = GM_getValue("up_batch_start", "");
+    upBatchState.end = GM_getValue("up_batch_end", "");
+    initialized = true;
+  }
+
+  function loadCachedList() {
+    if (library || cachedListLoaded) return;
+    cachedListLoaded = true;
+    const cached = GM_getValue("saved_items_cache_v1", null);
+    if (cached?.worker === savedItemsCacheWorker && Array.isArray(cached.items)) savedItemsCache = cached.items;
+  }
   const saveGroupListeners = new Set();
 
   function resetSavedConnection(worker) {
@@ -456,11 +1882,14 @@
   }
 
   function cacheSavedItems(items) {
+    if (library) return;
     savedItemsCache = items;
     try { GM_setValue("saved_items_cache_v1", { worker: savedItemsCacheWorker, items }); } catch { /* 缓存失败不影响列表 */ }
   }
 
   function recordSaved(item) {
+    // 本地读写一致，只有旧版云端列表需要补入刚保存的条目。
+    if (library) return;
     savedLocal.unshift(item);
     if (savedItemsCache) {
       savedItemsCache = [
@@ -484,7 +1913,7 @@
       "z-index": "2147483647", "max-width": "86vw", "box-shadow": C.panelShadow,
     }, isError ? null : svgIcon("check", 13), msg);
     playAnim(toastEl, "slide");
-    document.documentElement.append(toastEl);
+    uiRoot().append(toastEl);
     setTimeout(() => { if (toastEl) { toastEl.style.setProperty("opacity", "0"); toastEl.style.setProperty("transition", "opacity .25s ease"); } setTimeout(() => toastEl && toastEl.remove(), 260); }, isError ? 4200 : 2400);
   }
 
@@ -783,58 +2212,6 @@
   }
 
   // 字幕优先级:人工中文(zh-CN) > AI 中文(ai-zh) > 其他中文 > 任意
-  function pickSubtitle(subs) {
-    const rank = (s) => {
-      const lan = s.lan || "";
-      if (lan === "zh-CN") return 0;
-      if (lan === "ai-zh") return 1;
-      if (lan.startsWith("zh")) return 2;
-      return 3;
-    };
-    return subs.length ? subs.reduce((a, b) => (rank(b) < rank(a) ? b : a)) : null;
-  }
-
-  function lanLabel(lan) {
-    return { "zh-CN": "中文(人工)", "ai-zh": "中文(AI识别)" }[lan] || lan;
-  }
-
-  function fmtClock(sec) {
-    const s = Math.max(0, Math.floor(sec || 0));
-    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
-    return h ? `${h}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}`
-             : `${m}:${String(ss).padStart(2, "0")}`;
-  }
-
-  // json3 字幕 body → 带时间戳的逐行文本;跳过空行和连续重复行(AI 字幕常见)
-  function subtitleToLines(body) {
-    const lines = [];
-    let last = "";
-    for (const seg of body) {
-      const t = (seg.content || "").replace(/\s+/g, " ").trim();
-      if (!t || t === last) continue;
-      last = t;
-      lines.push(`[${fmtClock(seg.from)}] ${t}`);
-    }
-    return lines;
-  }
-
-  function fmtComment(r, idx, isTop) {
-    const uname = (r.member && r.member.uname) || "匿名";
-    const when = new Date((r.ctime || 0) * 1000).toLocaleString("zh-CN", { hour12: false });
-    const out = [
-      `${isTop ? "[置顶] " : ""}#${idx} ${uname} · ${when} · 👍${r.like || 0}`,
-      ((r.content && r.content.message) || "").trim(),
-    ];
-    const subs = r.replies || [];
-    // 未整楼抓取时只展示接口内嵌的前几条预览
-    const shown = r.fullReplies ? subs : subs.slice(0, 3);
-    for (const s of shown) {
-      out.push(`    ↳ ${((s.member && s.member.uname) || "?")}: ${((s.content && s.content.message) || "").trim()}`);
-    }
-    if ((r.rcount || 0) > shown.length) out.push(`    (另有 ${r.rcount - shown.length} 条回复)`);
-    return out.filter((x) => x.trim()).join("\n");
-  }
-
   /* WI-PURE-END */
 
   /* WI-PURE-BEGIN —— 批量保存/UP主时间范围:无 DOM/网络依赖,test/batch.test.mjs 抽取单测 */
@@ -1183,158 +2560,25 @@
     return viewCache.p;
   }
 
-  function biliItemHeader(v, extra) {
-    const link = "https://www.bilibili.com/video/" + v.bvid + (v.pages > 1 ? "/?p=" + v.pageIndex : "");
-    const L = [`视频: ${v.title}`, `UP主: ${v.owner || "?"}`];
-    if (v.pages > 1) L.push(`分P: ${v.pageIndex}/${v.pages} ${v.part}`.trim());
-    if (v.duration) L.push(`时长: ${fmtClock(v.duration)}`);
-    if (extra) L.push(...extra);
-    L.push(`链接: ${link}`);
-    return { text: L.join("\n"), link };
-  }
-
-  // 返回 { url, baseTitle, suffix, stat, content } 供面板保存
-  async function saveBiliSubtitle(vp) {
-    const v = await getView(vp);
-    const data = await biliApi("/x/player/wbi/v2", { aid: v.aid, bvid: v.bvid, cid: v.cid });
-    const chosen = pickSubtitle((data.subtitle && data.subtitle.subtitles) || []);
-    if (!chosen) {
-      // 批量与单条走的是同一个接口:未登录时只有人工 CC 字幕会下发,AI 字幕列表为空
-      throw new Error(biliLogin === false
-        ? "B站未登录:该视频没有公开 CC 字幕,AI 字幕要登录后才能获取,请登录 B 站后重试"
-        : "该视频没有可用字幕:无 CC 字幕,B站也未生成 AI 字幕(部分视频不会生成;若画面里直接印着字幕,那是硬字幕,无法提取)");
-    }
-    const r = await gmRequest(String(chosen.subtitle_url).replace(/^\/\//, "https://"));
-    let body;
-    try { body = JSON.parse(r.responseText).body || []; } catch { throw new Error("字幕文件解析失败"); }
-    const lines = subtitleToLines(body);
-    if (!lines.length) throw new Error("字幕内容为空");
-    const head = biliItemHeader(v, [`字幕: ${lanLabel(chosen.lan)} · ${lines.length} 段`]);
-    return {
-      url: head.link, baseTitle: v.title, suffix: "字幕",
-      stat: `已抓取字幕 ${lines.length} 段(${lanLabel(chosen.lan)})`,
-      content: head.text + "\n\n" + lines.join("\n"),
-    };
+  let capture;
+  function videoCapture() {
+    return capture ??= getRuntime().createBiliCapture({
+      getView, biliApi, gmRequest, isGuest: () => biliLogin === false,
+    });
   }
 
   // 批量场景复用单条字幕抓取:抓完直接写入收集箱,返回标题与统计
   async function collectBiliSubtitle(bvid, page = 1, groupId = selectedSaveGroup) {
-    const r = await saveBiliSubtitle({ bvid, page });
+    const r = await videoCapture().subtitle({ bvid, page });
     const title = `${r.baseTitle} · ${r.suffix}`;
     const saved = await gmFetch("POST", "/api/save", {
-      url: r.url, title, site: "www.bilibili.com", type: "bilibili", content: r.content, group_id: groupId,
+      url: r.url, title, site: "www.bilibili.com", type: "bilibili", kind: "subtitle", content: r.content, group_id: groupId,
     });
     recordSaved(saved);
     return { title, stat: r.stat, saved };
   }
 
   // 评论主接口(网页版同款):按热度 + 游标分页;风控(-352)时带着已抓到的返回
-  async function fetchCommentsMain(v, maxMain) {
-    const main = [];
-    let top = null, allCount = 0, offset = "";
-    for (let i = 0; i < 10 && main.length < maxMain; i++) {
-      let data;
-      try {
-        data = await biliApi("/x/v2/reply/main", {
-          oid: v.aid, type: 1, mode: 3, plat: 1,
-          pagination_str: JSON.stringify({ offset }),
-        });
-      } catch (e) {
-        if (e.code === -352) break;
-        throw e;
-      }
-      if (data.cursor && data.cursor.all_count) allCount = data.cursor.all_count;
-      if (i === 0 && data.top && data.top.upper) top = data.top.upper;
-      const replies = data.replies || [];
-      if (!replies.length) break;
-      main.push(...replies);
-      const next = data.cursor && data.cursor.pagination_reply && data.cursor.pagination_reply.next_offset;
-      if (!next) break;
-      offset = next;
-    }
-    return { main, top, allCount, legacy: false };
-  }
-
-  // 旧版接口兜底:普通分页;未登录时可能只有部分数据,楼中楼同样内嵌在前几条
-  async function fetchCommentsLegacy(v, maxMain) {
-    const main = [];
-    let allCount = 0;
-    for (let pn = 1; pn <= 10 && main.length < maxMain; pn++) {
-      const data = await biliApi("/x/v2/reply", { type: 1, oid: v.aid, sort: 2, pn, ps: 20 });
-      if (data.page && data.page.count) allCount = data.page.count;
-      const replies = data.replies || [];
-      if (!replies.length) break;
-      main.push(...replies);
-    }
-    return { main, top: null, allCount, legacy: true };
-  }
-
-  // 楼中楼接口:按 root 分页拉取某条主楼下的全部回复
-  async function fetchReplies(v, root, onProgress) {
-    const all = [];
-    for (let pn = 1; pn <= 20; pn++) {
-      let data;
-      try {
-        data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps: 20 });
-      } catch (e) {
-        if (e.code === -352) break;
-        throw e;
-      }
-      const replies = data.replies || [];
-      if (!replies.length) break;
-      all.push(...replies);
-      const count = (data.page && data.page.count) || all.length;
-      if (all.length >= count) break;
-    }
-    onProgress && onProgress(all.length);
-    return all;
-  }
-
-  // 按热度抓主楼评论(含接口附带的楼中楼前几条),最多 100 条
-  async function saveBiliComments(vp, maxMain = 100, onProgress) {
-    const v = await getView(vp);
-    let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
-    if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
-    const seen = new Set();
-    const uniq = [];
-    for (const r of (top ? [top, ...main] : main)) {
-      const id = r.rpid_str || String(r.rpid);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      uniq.push(r);
-      if (uniq.length >= maxMain) break;
-    }
-    if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
-    // 楼中楼整楼抓取:内嵌预览装不下(r.count > 3)的主楼,翻页拉全回复
-    let replyTotal = 0;
-    const needFull = uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length);
-    for (let i = 0; i < needFull.length; i++) {
-      const r = needFull[i];
-      const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
-      if (full.length) {
-        // 去掉与内嵌预览重复的,楼中楼按时间正序展示
-        const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
-        const extra = (r.replies || []).filter((s) => !seenSub.has(s.rpid_str || String(s.rpid)));
-        r.replies = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
-        r.fullReplies = true;
-        replyTotal += r.replies.length;
-      }
-      if (onProgress) onProgress(`楼中楼 ${i + 1}/${needFull.length}(已取 ${replyTotal} 条回复)`);
-    }
-    const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));
-    const head = biliItemHeader(v, [
-      `评论: 按热度,共 ${allCount || "?"} 条,已保存 ${uniq.length} 条` +
-        (needFull.length ? `,含楼中楼 ${replyTotal} 条` : "(含楼中楼)") +
-        (legacy ? ",旧接口可能不完整" : ""),
-    ]);
-    return {
-      url: head.link, baseTitle: v.title, suffix: "热门评论",
-      stat: `已抓取评论 ${uniq.length}/${allCount || "?"} 条` +
-        (needFull.length ? ` + 楼中楼 ${replyTotal} 条` : ""),
-      content: head.text + "\n\n" + blocks.join("\n\n"),
-    };
-  }
-
   // ---------- 批量任务:UP主投稿列表 / 多网址保存 ----------
 
   const UP_BATCH_MAX = 300;   // 单次最多处理视频数,避免一次写入过多 KV
@@ -1347,8 +2591,15 @@
 
   // 批量开始前先确认 Worker 地址/Token 可用,避免抓取几百条后才发现全存不进去。
   // 返回空字符串表示可用,否则返回可直接展示的错误原因。
+  async function confirmScriptBatch(limit) {
+    if (!library || localMode || limit < 20) return true;
+    const { bytes } = await library.info();
+    return window.confirm(`本机已用约 ${(bytes / 1e6).toFixed(1)} MB。本次最多保存 ${limit} 条，实际大小取决于正文长度。油猴存储过大可能影响日常浏览，建议先备份。继续吗？`);
+  }
+
   async function ensureWorkerReady() {
     const { worker, token } = $storage.get();
+    if (library) return "";
     if (!worker || !token) {
       const msg = "请先在设置中填写 Worker 地址和 Token";
       toast(msg, true);
@@ -1358,7 +2609,7 @@
       await gmFetch("GET", "/api/settings", null, { timeout: 15000 });
       return "";
     } catch (e) {
-      const msg = "Worker 连接失败: " + (e.message || e);
+      const msg = (localMode ? "本地资料库读取失败：" : "Worker 连接失败: ") + (e.message || e);
       toast(msg, true);
       return msg;
     }
@@ -1509,7 +2760,7 @@
         title,
         site: host || "web",
         type: "web",
-        content: art.lines.join("\n\n"),
+        content: art.lines.join("\n\n"), kind: "web",
         group_id: groupId,
       });
       recordSaved(saved);
@@ -1541,9 +2792,8 @@
   // 记忆位置只存过拖动那一刻的坐标,之后窗口缩小/浏览器缩放/换显示器都会让它落到视口外,
   // 按钮就此永久消失(且坐标跨站共用,处处都看不见)。取用与重定位时一律钳制进当前视口。
   // 注意:只钳制显示,不回写存储——这样窗口变大后仍能回到原来的位置
-  function clampButton() {
+  function clampButton(btnX = GM_getValue("btnX", null), btnY = GM_getValue("btnY", null)) {
     if (!btnEl) return;
-    const { btnX, btnY } = $storage.get();
     if (btnX == null || btnY == null) return; // 默认右下角定位,随视口自适应,无需处理
     btnEl.style.setProperty("left", clampBtn(btnX, btnMaxX()) + "px");
     btnEl.style.setProperty("top", clampBtn(btnY, btnMaxY()) + "px");
@@ -1567,15 +2817,16 @@
 
   // 页面打开期间视口收缩(拖出侧边栏/打开 DevTools/拔掉外接屏)同样会让球瞬间失联,
   // 加载时钳制救不了这种情况,所以监听 resize 主动拉回
-  if (typeof addEventListener === "function") addEventListener("resize", clampButton);
+  if (typeof addEventListener === "function") addEventListener("resize", () => clampButton());
 
   function makeButton() {
+    const btnX = GM_getValue("btnX", null), btnY = GM_getValue("btnY", null);
     const btn = h("div", {
       position: "fixed", "z-index": "2147483646",
-      left: $storage.get().btnX != null ? $storage.get().btnX + "px" : "",
-      top: $storage.get().btnY != null ? $storage.get().btnY + "px" : "",
-      right: $storage.get().btnX != null ? "" : "16px",
-      bottom: $storage.get().btnY != null ? "" : "96px",
+      left: btnX != null ? btnX + "px" : "",
+      top: btnY != null ? btnY + "px" : "",
+      right: btnX != null ? "" : "16px",
+      bottom: btnY != null ? "" : "96px",
       width: BTN_SIZE + "px", height: BTN_SIZE + "px", "border-radius": "50%",
       background: `url("${FLOAT_ICON}") center/cover no-repeat, ${rgbaOf(C.accent, 0.92)}`,
       display: "flex", "align-items": "center", "justify-content": "center",
@@ -1584,10 +2835,20 @@
       transition: "transform .15s ease, box-shadow .15s ease",
     });
     btnEl = btn;
-    clampButton(); // 坐标可能来自更早、更大的视口:先钳制进当前视口再挂载
+    clampButton(btnX, btnY); // 坐标可能来自更早、更大的视口:先钳制进当前视口再挂载
     playAnim(btn, "pop");
-    btn.title = "Webbin 收集箱";
+    btn.title = localMode ? "Webbin 本地收集箱" : "Webbin 收集箱";
     btn.setAttribute("data-wi-ui", "1");
+    if (localMode) {
+      btn.setAttribute("role", "button");
+      btn.setAttribute("aria-label", "打开 Webbin 本地收集箱");
+      btn.tabIndex = 0;
+      btn.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        togglePanel();
+      });
+    }
     btn.addEventListener("mouseenter", () => { btn.style.setProperty("transform", "scale(1.08)"); btn.style.setProperty("box-shadow", "0 4px 16px rgba(0,0,0,0.35)"); });
     btn.addEventListener("mouseleave", () => { btn.style.setProperty("transform", ""); btn.style.setProperty("box-shadow", "0 2px 10px rgba(0,0,0,0.3)"); });
 
@@ -1616,7 +2877,7 @@
       }
       drag = null;
     });
-    document.documentElement.append(btn);
+    uiRoot().append(btn);
   }
 
   // ---------- 面板 ----------
@@ -1649,6 +2910,11 @@
   }
 
   function initVersionFooter(el) {
+    if (library) {
+      el.replaceChildren(`Webbin 本地版 v${SCRIPT_VERSION} · 资料保存在此浏览器`);
+      el.style.setProperty("color", C.sub);
+      return;
+    }
     if (versionCache && Date.now() - versionCache.at < 10 * 60 * 1000) {
       renderVersionFooter(el, versionCache);
       return;
@@ -1676,8 +2942,10 @@
 
   function togglePanel() {
     if (panelEl) { closePanel(); return; }
+    initializePanel();
+    library?.resume?.();
     panelEl = buildPanel();
-    document.documentElement.append(panelEl);
+    uiRoot().append(panelEl);
     switchTab("save");
   }
 
@@ -1710,7 +2978,8 @@
 
   // 滚动条样式:只作用于面板内部([data-wi-ui] 后代),不污染宿主页面;webkit 系与 Firefox 各一份
   function injectScrollbarStyle() {
-    if (document.getElementById("webbin-scrollbar-style")) return;
+    const styles = localMode?.root || document;
+    if (styles.getElementById("webbin-scrollbar-style")) return;
     const st = document.createElement("style");
     st.id = "webbin-scrollbar-style";
     st.textContent =
@@ -1719,7 +2988,11 @@
       "[data-wi-ui] ::-webkit-scrollbar-thumb { background: " + C.border + "; border-radius: 4px; }" +
       "[data-wi-ui] ::-webkit-scrollbar-thumb:hover { background: " + C.sub + "; }" +
       "[data-wi-ui] ::-webkit-scrollbar-track, [data-wi-ui] ::-webkit-scrollbar-corner { background: transparent; }";
-    document.head.append(st);
+    if (localMode) {
+      GM_addStyle(st.textContent);
+      st.textContent = "";
+      localMode.root.append(st);
+    } else document.head.append(st);
   }
 
   function applyPanelPos(overlay) {
@@ -1756,7 +3029,11 @@
         display: "flex", "align-items": "center", "justify-content": "center",
         "font-weight": "700", "font-size": "12px", "box-shadow": C.pillShadow, "flex-shrink": "0",
       }, "W"),
-      h("span", { "font-weight": "700", "font-size": "14px", "letter-spacing": "-0.01em", color: C.text }, "Webbin"),
+      h("span", { "font-weight": "700", "font-size": "14px", "letter-spacing": "-0.01em", color: C.text, "white-space": "nowrap" }, "Webbin"),
+      library ? h("span", {
+        "font-size": "10.5px", "font-weight": "600", padding: "1px 7px", "border-radius": "9999px",
+        background: C.bg2, border: `1px solid ${C.border}`, color: C.sub, "white-space": "nowrap",
+      }, "本地") : null,
     );
     const tabs = mkTrack();
     const header = h("div", {
@@ -1781,6 +3058,8 @@
     }, header, body, footer);
     playAnim(panel, "pop");
     panel.setAttribute("data-wi-ui", "1");
+    panel.className = "wi-local-panel";
+    header.className = "wi-local-header";
 
     for (const [key, label] of [["save", "当前页"], ["list", "已保存"], ["chat", "对话"], ["settings", "设置"]]) {
       const b = h("button", {
@@ -1802,6 +3081,7 @@
     panel._state = state;
     const version = h("span");
     overlay._positionHint = h("span", { "white-space": "nowrap", "margin-left": "8px" });
+    overlay._positionHint.className = "wi-position-hint";
     footer.append(version, overlay._positionHint);
     applyPanelPos(overlay);
     initVersionFooter(version);
@@ -1850,9 +3130,7 @@
     running: false, checking: false, cancel: false, aborted: false,
     total: 0, done: 0, ok: 0, fail: 0, skipped: 0,
     results: [], status: "", summary: "", error: "",
-    preset: GM_getValue("up_batch_preset", "30d"),
-    start: GM_getValue("up_batch_start", ""),
-    end: GM_getValue("up_batch_end", ""),
+    preset: "30d", start: "", end: "",
     est: "", estGen: 0, estCacheKey: "", estCacheText: "",
   };
   let upBatchDom = null;
@@ -1870,7 +3148,7 @@
   }
 
   function jobStatusText(st, verb) {
-    if (st.checking) return "正在检查 Worker 连接…";
+    if (st.checking) return library ? "正在检查本地资料库…" : "正在检查 Worker 连接…";
     if (st.running && st.cancel) return "正在停止…(等待当前请求结束)";
     if (!st.running) return st.summary || st.status || "";
     // 列表扫描阶段还没有 total,显示“读取第 N 页”比 0/? 更有用
@@ -2077,7 +3355,7 @@
         GM_setValue("up_batch_start", bounds.start);
         GM_setValue("up_batch_end", bounds.end);
       } catch { /* 存储满不影响本次任务 */ }
-      runUpBatch(mid, bounds, selectedSaveGroup);
+      if (await confirmScriptBatch(UP_BATCH_MAX)) runUpBatch(mid, bounds, selectedSaveGroup);
     } finally {
       st.checking = false;
       paintUpBatch();
@@ -2292,7 +3570,7 @@
       if (capped.length >= 10 && !confirm(
         `将批量保存 ${capped.length} 个网址(普通网页存正文,B站视频抓字幕),继续?`,
       )) return;
-      runBatchSave(capped, batchSaveDom ? batchSaveDom.groupSelect.value : selectedSaveGroup);
+      if (await confirmScriptBatch(capped.length)) runBatchSave(capped, batchSaveDom ? batchSaveDom.groupSelect.value : selectedSaveGroup);
     } finally {
       st.checking = false;
       paintBatchSave();
@@ -2401,6 +3679,7 @@
           site: "www.bilibili.com",
           type: "bilibili",
           content: r.content,
+          kind: r.kind,
           group_id: groupSelect.value,
         });
         recordSaved(saved);
@@ -2428,7 +3707,7 @@
           title: titleInput.value.trim() || location.href,
           site: location.hostname,
           type: "bilibili",
-          content: "",
+          content: "", kind: "link",
           group_id: groupSelect.value,
         });
         recordSaved(saved);
@@ -2463,9 +3742,9 @@
 
     if (vp) {
       const subBtn = mkBtn("保存字幕", C.accent, true,
-        () => runBiliAction(subBtn, "保存字幕", "⏳ 抓取字幕中", () => saveBiliSubtitle(vp)));
+        () => runBiliAction(subBtn, "保存字幕", "⏳ 抓取字幕中", () => videoCapture().subtitle(vp)));
       const cmtBtn = mkBtn("保存评论", undefined, false,
-        () => runBiliAction(cmtBtn, "保存评论", "⏳ 抓取评论中", (prog) => saveBiliComments(vp, 100, prog)));
+        () => runBiliAction(cmtBtn, "保存评论", "⏳ 抓取评论中", (prog) => videoCapture().comments(vp, 100, prog)));
       const linkBtn = mkBtn("仅存链接", undefined, false, () => saveLink(linkBtn));
       body.append(
         h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "8px" },
@@ -2522,7 +3801,7 @@
           title: titleInput.value.trim() || location.href,
           site: location.hostname,
           type: "web",
-          content: (result.lines || []).join("\n\n"),
+          content: (result.lines || []).join("\n\n"), kind: result.lines?.length ? "web" : "link",
           group_id: groupSelect.value,
         });
         recordSaved(saved);
@@ -2536,8 +3815,8 @@
 
     const hint = h("div", { "margin-top": "8px", "font-size": "11px", color: C.muted },
       bili
-        ? "检测到 B 站页面(番剧/短链等):只保存链接,PC 归档脚本会自动下载字幕并生成总结。"
-        : "自动提取网页正文(Readability)并落盘为 Markdown。");
+        ? (library ? "此页面可以保存链接。打开普通视频页后可抓取字幕和评论。" : "检测到 B 站页面(番剧/短链等):只保存链接,PC 归档脚本会自动下载字幕并生成总结。")
+        : (library ? "自动提取网页正文，保存到此浏览器。" : "自动提取网页正文(Readability)并落盘为 Markdown。"));
 
     body.append(
       h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "8px" },
@@ -2557,7 +3836,7 @@
   // ---- Tab: 已保存列表 ----
 
   // 跨面板开关保留选择状态(页面刷新即清空)
-  let savedListView = GM_getValue("saved_list_view_v1", "grid") === "list" ? "list" : "grid";
+  let savedListView = "grid";
   const selectedIds = new Set();
   // 上一次批量总结的失败报告:{ failures:[{title,msg}], aborted, remain },跨 Tab 重建保留
   let batchReport = null;
@@ -2574,6 +3853,7 @@
   };
 
   function buildListTab(body) {
+    loadCachedList();
     const connectionVersion = savedConnectionVersion;
     // 底部居中悬浮的药丸批量操作坞(StashDock Batch Action Dock):0 项选中时隐藏,勾选后浮现
     const bar = h("div", {
@@ -2884,11 +4164,27 @@
       }
       const visible = visibleItems();
       if (!visible.length) {
-        listEl.append(h("div", { color: C.sub, padding: "24px", "text-align": "center" },
+        listEl.append(h("div", { "grid-column": "1 / -1", color: C.sub, padding: "24px", "text-align": "center" },
           "没有匹配的资料", h("div", { "margin-top": "4px", "font-size": "12px" }, "试试其他关键词或切换分组")));
         return;
       }
-      for (const it of visible) listEl.append(renderListItem(it, renderBar));
+      let offset = 0;
+      function more() {
+        const next = visible.slice(offset, offset + 50);
+        for (const it of next) listEl.append(renderListItem(it, renderBar));
+        offset += next.length;
+        if (offset < visible.length) {
+          const button = mkBtn(`加载更多（${offset}/${visible.length}）`, undefined, false, () => {
+            button.remove();
+            more();
+          });
+          button.style.setProperty("grid-column", "1 / -1");
+          button.style.setProperty("justify-self", "center");
+          button.style.setProperty("margin-top", "4px");
+          listEl.append(button);
+        }
+      }
+      more();
     };
 
     function mkDockBtn(label, color, bold, fn) {
@@ -3453,15 +4749,110 @@
   }
   /* WI-PURE-END */
 
-  function downloadText(filename, text) {
+  function downloadText(filename, text, type = "text/markdown") {
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(new Blob([text], { type: "text/markdown" }));
+    a.href = URL.createObjectURL(new Blob([text], { type }));
     a.download = filename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   }
 
   // ---- Tab: 设置 ----
+
+  function switchLibrary(useLocal) {
+    const note = useLocal
+      ? "切换到本地收集箱并刷新页面？原云端资料仍保留。请在本地设置中单独连接上传，历史资料不会自动迁移。"
+      : "切换到原 Worker 收集箱？本地收藏仍保留，当前页将刷新。";
+    if (!window.confirm(note)) return;
+    GM_setValue("prefer_local_v1", useLocal);
+    location.reload();
+  }
+
+  function buildLocalSettings(body, positions) {
+    function row(title, description, actions) {
+      const heading = h("h3", {}, title);
+      const note = h("p", {}, description);
+      const element = h("section", {}, h("div", {}, heading, note), actions);
+      element.className = "wi-local-row";
+      return element;
+    }
+    const file = document.createElement("input");
+    file.type = "file";
+    file.accept = ".json,application/json";
+    file.hidden = true;
+    const status = h("p");
+    status.className = "wi-local-status";
+    status.setAttribute("role", "status");
+    const exportButton = mkBtn("导出收藏备份", undefined, true, () => handleBackup(async () => {
+      const volumes = await library.backupPlan();
+      const stamp = new Date().toISOString().slice(0, 10);
+      for (const [i, ids] of volumes.entries()) {
+        const backup = await library.backup({ids, part:i+1, parts:volumes.length});
+        const suffix = volumes.length > 1 ? `-${i+1}-of-${volumes.length}` : "";
+        downloadText(`webbin-local-${stamp}${suffix}.json`, JSON.stringify(backup), "application/json");
+      }
+      return volumes.length === 1 ? "已生成收藏备份。" : `已生成 ${volumes.length} 卷，请核对下载数量，恢复时逐卷导入。`;
+    }, "正在导出…"));
+    const importButton = mkBtn("从备份导入", () => file.click());
+    exportButton.classList.add("wi-local-primary");
+    const aiButton = localMode && mkBtn("打开 AI 设置", () => localMode.openSettings().catch((error) => toast(error.message, true)));
+
+    async function handleBackup(action, pending) {
+      exportButton.disabled = importButton.disabled = true;
+      status.style.setProperty("color", C.sub);
+      status.textContent = pending;
+      try { status.textContent = await action(); }
+      catch (error) { status.style.setProperty("color", C.danger); status.textContent = error.message; }
+      finally { exportButton.disabled = importButton.disabled = false; }
+    }
+
+    file.addEventListener("change", () => {
+      const selected = file.files?.[0];
+      file.value = "";
+      if (!selected) return;
+      handleBackup(async () => {
+        if (selected.size > 40 * 1024 * 1024) throw new Error("备份文件超过 40 MB。");
+        let backup;
+        try { backup = JSON.parse(await selected.text()); } catch { throw new Error("备份文件不是有效的 JSON。"); }
+        const { itemsAdded, groupsAdded, itemsSkipped } = await library.restore(backup);
+        sync.refresh();
+        resetSavedConnection($storage.get().worker);
+        return `已导入 ${itemsAdded} 条收藏和 ${groupsAdded} 个分组，跳过 ${itemsSkipped} 条已有收藏。`;
+      }, "正在导入…");
+    });
+
+    const backupActions = h("div", {}, exportButton, importButton);
+    backupActions.className = "wi-local-actions";
+    const badge = h("span", {}, "本机存储");
+    badge.className = "wi-local-badge";
+    const heading = h("div", {}, h("h2", {}, "收集箱设置"), badge);
+    heading.className = "wi-local-heading";
+    const groups = h("details", {}, h("summary", {}, "分组管理"), renderGroupManager(null, { compact: true }));
+    const sync = getRuntime().createStoragePanel({
+      extension: !!localMode, getInfo: () => library.info(),
+      action: (name, payload) => library.action(name, payload),
+      makeButton: (label, onClick, variant) => mkBtn(label,
+        variant === "danger" ? C.danger : undefined, variant === "primary", onClick),
+      playAnim,
+    });
+    const surface = h("div", {},
+      sync.element,
+      row("本地资料", "备份收藏和分组，导入时保留已有资料。", backupActions),
+      file, status,
+      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : []),
+      row("面板位置", "选择收集箱打开的位置。", positions),
+      groups,
+    );
+    surface.className = "wi-local-surface";
+    if (!localMode) {
+      const {worker, token} = $storage.get();
+      surface.append(row("原云端模式", "直接使用 Worker 收藏和对话。切换不会迁移或清空本地资料。",
+        mkBtn(worker && token ? "切回云端" : "设置原云端模式", undefined, false, () => switchLibrary(false))));
+    }
+    const layout = h("div", {}, heading, surface);
+    layout.className = "wi-local-settings";
+    body.append(layout);
+  }
 
   function buildSettingsTab(body) {
     const { worker, token } = $storage.get();
@@ -3479,6 +4870,17 @@
       positionButtons[pos] = b; positions.append(b);
     }
     paintPosition();
+    if (library) {
+      buildLocalSettings(body, positions);
+      return;
+    }
+    body.append(bento(
+      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
+        h("div", {},
+          h("div", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "存储模式"),
+          h("div", { "font-size": "11.5px", color: C.muted, "margin-top": "2px" }, "正在使用原 Worker 收集箱。也可以先保存在本机，按需上传。")),
+        mkBtn("切换到本地收集箱", undefined, false, () => switchLibrary(true))),
+    ));
     body.append(bento(
       h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "10px", "flex-wrap": "wrap" },
         h("div", {},
@@ -3693,7 +5095,7 @@
   }
 
   // ---- 分组管理(设置页 & 已保存页胶囊标签云) ----
-  function renderGroupManager(onChanged) {
+  function renderGroupManager(onChanged, opts = {}) {
     const gmList = h("div", { display: "flex", "flex-wrap": "wrap", gap: "6px", "margin-bottom": "10px" });
     const gmName = mkInput("", "新分组名(≤50 字,如「AI 工程」)");
 
@@ -3772,6 +5174,16 @@
     });
 
     renderGroups();
+    if (opts.compact) {
+      return h("div", {
+        background: C.bg2, border: `1px solid ${C.border}`, "border-radius": "13px",
+        padding: "11px 12px", "margin-top": "2px",
+      },
+        gmList,
+        h("div", { display: "flex", gap: "8px", "align-items": "center" }, h("div", { flex: "1" }, gmName), createBtn),
+        h("div", { "font-size": "11px", color: C.muted, "margin-top": "7px" }, "删除分组不会删除资料，自动归入默认组"),
+      );
+    }
     return h("div", { "margin-top": "14px", "padding-top": "12px", "border-top": `1px solid ${C.border}` },
       h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", "margin-bottom": "8px" },
         h("span", { "font-size": "12px", "font-weight": "600", color: C.text }, "自定义资料分组"),
@@ -4603,6 +6015,16 @@
   }
 
   function buildChatTab(body) {
+    if (library && !localMode) {
+      body.append(h("div", { padding: "14px" }, bento(
+        h("div", { display: "flex", "align-items": "center", gap: "8px", "margin-bottom": "6px" },
+          svgIcon("sparkles", 15),
+          h("span", { "font-weight": "600", "font-size": "13.5px", color: C.text }, "AI 知识库对话")),
+        h("div", { "font-size": "12px", color: C.sub, "line-height": "1.6" },
+          "油猴本地模式可直接收藏和导出。AI 对话请使用桌面扩展或原 Worker 收集箱。"),
+      )));
+      return;
+    }
     // 左右 14px 留白:顶栏/消息/输入区与其它 Tab 保持视觉对齐
     const root = h("div", { height: "100%", "box-sizing": "border-box", display: "flex", "flex-direction": "column", padding: "0 14px 12px" });
     body.append(root);

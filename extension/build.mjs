@@ -1,0 +1,48 @@
+import { readFile, mkdir, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { zipSync } from "fflate";
+
+const dir = fileURLToPath(new URL(".", import.meta.url));
+const src = (path) => new URL(path, import.meta.url);
+const source = await readFile(src("../userscript/src/entry/panel.js"), "utf8");
+const manifest = JSON.parse(await readFile(src("manifest.json"), "utf8"));
+const version = source.match(/^\/\/\s+@version\s+([\d.]+)\s*$/m)?.[1];
+const marker = "// ==/UserScript==";
+if (!version || !source.includes(marker)) throw new Error("无法读取 Webbin 脚本的版本或入口。");
+manifest.version = version;
+const body = source.slice(source.indexOf(marker) + marker.length)
+  .replace("/* WEBBIN_RUNTIME */", "return { createStoragePanel, createBiliCapture };");
+
+const options = { bundle: true, format: "iife", platform: "browser", target: "chrome116", write: false, absWorkingDir: dir };
+const content = await build({ ...options, loader: { ".css": "text" }, stdin: {
+  resolveDir: dir,
+  contents: `import { mountLocalUi } from './src/content.js';
+import { createStoragePanel } from '../userscript/src/ui/storage-panel.js';
+import { createBiliCapture } from '../userscript/src/capture/bilibili.js';
+mountLocalUi(({ Readability, WEBBIN_LOCAL, GM_info, GM_getValue, GM_setValue, GM_deleteValue, GM_registerMenuCommand, GM_addStyle, GM_xmlhttpRequest }) => {
+${body}
+}).catch(console.error);`,
+} });
+
+const files = {
+  "manifest.json": Buffer.from(JSON.stringify(manifest, null, 2) + "\n"),
+  "content.js": content.outputFiles[0].contents,
+  "offscreen.html": Buffer.from('<!doctype html><html><head><meta charset="utf-8"><title>Webbin Local</title></head><body><script src="offscreen.js"></script></body></html>'),
+  "icon.png": await readFile(src("../assets/webbin_icon_coral.png")),
+  "settings.html": await readFile(src("settings.html")),
+  "settings.css": await readFile(src("settings.css")),
+  "Readability-LICENSE.md": await readFile(src("node_modules/@mozilla/readability/LICENSE.md")),
+};
+for (const entry of ["background", "offscreen", "local-service", "settings"]) {
+  const result = await build({ ...options, entryPoints: [`src/${entry}.js`], plugins: [{
+    name: "omit-cloud-install-route",
+    setup(builder) { builder.onLoad({ filter: /\.user\.js$/ }, () => ({ contents: "export default ''" })); },
+  }] });
+  files[`${entry}.js`] = result.outputFiles[0].contents;
+}
+
+await mkdir(src("dist/webbin-local/"), { recursive: true });
+await Promise.all(Object.entries(files).map(([name, content]) => writeFile(src(`dist/webbin-local/${name}`), content)));
+await writeFile(src(`dist/webbin-local-v${version}.zip`), zipSync(files));
+console.log(`Built Webbin Local ${version} to extension/dist/webbin-local and webbin-local-v${version}.zip`);

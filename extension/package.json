@@ -1,0 +1,16 @@
+{
+  "name": "webbin-local",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.15.0" },
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/local-store.test.mjs"
+  },
+  "devDependencies": {
+    "@mozilla/readability": "0.5.0",
+    "esbuild": "0.28.2",
+    "fake-indexeddb": "6.2.5",
+    "fflate": "0.8.2"
+  }
+}

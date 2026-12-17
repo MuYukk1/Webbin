@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>AI 与云端设置 · Webbin 本地版</title>
+  <link rel="stylesheet" href="settings.css">
+  <script src="settings.js" defer></script>
+</head>
+<body>
+  <main>
+    <header>
+      <img src="icon.png" width="48" height="48" alt="">
+      <span>Webbin 本地版</span>
+    </header>
+    <h1>AI 设置</h1>
+    <p class="intro">连接一个兼容 OpenAI 接口的模型，用它总结收藏或回答关于资料的问题。</p>
+    <form aria-label="模型服务配置">
+      <label for="api-base">API 地址</label>
+      <input id="api-base" type="url" autocomplete="off" placeholder="https://api.deepseek.com/v1">
+      <label for="api-key">API Key</label>
+      <input id="api-key" type="password" autocomplete="new-password" aria-describedby="key-note">
+      <p id="key-note" class="hint">密钥保存在此浏览器的扩展数据中。</p>
+      <div class="field-heading">
+        <label for="model">模型</label>
+        <button type="button" id="refresh-models">读取模型列表</button>
+      </div>
+      <input id="model" list="models" autocomplete="off" placeholder="填写模型名或读取模型列表">
+      <datalist id="models"></datalist>
+      <div class="actions">
+        <button type="submit">保存设置</button>
+        <p id="feedback" role="status" aria-live="polite"></p>
+      </div>
+    </form>
+    <section id="cloud">
+      <h2>Cloudflare 上传</h2>
+      <p>本地收藏无需连接。验证后回到收集箱设置，可开启自动上传或单独补传历史。</p>
+      <form id="cloud-form" aria-label="云端服务配置">
+        <label for="endpoint">Worker 根地址</label>
+        <input id="endpoint" type="url" required autocomplete="off" placeholder="https://webbin.example.workers.dev">
+        <label for="cloud-key">Worker 口令</label>
+        <input id="cloud-key" type="password" required autocomplete="new-password">
+        <div class="actions">
+          <button type="submit">验证并连接</button>
+          <p class="hint" id="cloud-result" role="status" aria-live="polite"></p>
+        </div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>
