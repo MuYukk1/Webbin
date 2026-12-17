@@ -1,12 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "Webbin 本地版",
-  "description": "收藏网页正文和 B 站字幕、评论，在本机整理和备份资料。",
+  "name": "Webbin 浏览器扩展",
+  "description": "收藏网页正文和 B 站字幕、评论，支持本机整理备份与 Cloudflare 多端同步。",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "unlimitedStorage", "offscreen", "declarativeNetRequestWithHostAccess"],
   "host_permissions": ["http://*/*", "https://*/*"],
   "background": { "service_worker": "background.js" },
-  "action": { "default_title": "打开 Webbin 本地收集箱", "default_icon": "icon.png" },
+  "action": { "default_title": "打开 Webbin 收集箱", "default_icon": "icon.png" },
   "icons": { "128": "icon.png" },
   "content_scripts": [{
     "matches": ["http://*/*", "https://*/*"],

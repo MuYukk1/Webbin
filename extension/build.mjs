@@ -43,7 +43,7 @@ for (const entry of ["background", "offscreen", "local-service", "settings"]) {
   files[`${entry}.js`] = result.outputFiles[0].contents;
 }
 
-await mkdir(src("dist/webbin-local/"), { recursive: true });
-await Promise.all(Object.entries(files).map(([name, content]) => writeFile(src(`dist/webbin-local/${name}`), content)));
-await writeFile(src(`dist/webbin-local-v${version}.zip`), zipSync(files));
-console.log(`Built Webbin Local ${version} to extension/dist/webbin-local and webbin-local-v${version}.zip`);
+await mkdir(src("dist/webbin-browser-extension/"), { recursive: true });
+await Promise.all(Object.entries(files).map(([name, content]) => writeFile(src(`dist/webbin-browser-extension/${name}`), content)));
+await writeFile(src(`dist/webbin-browser-extension-v${version}.zip`), zipSync(files));
+console.log(`Built Webbin Browser Extension ${version} to extension/dist/webbin-browser-extension and webbin-browser-extension-v${version}.zip`);

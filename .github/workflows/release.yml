@@ -1,0 +1,122 @@
+name: 发布 Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: webbin-release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'MuYukk1/Webbin'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      should_release: ${{ steps.version.outputs.should_release }}
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: 检查版本号与已发布 Release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            const src = readFileSync("userscript/src/entry/panel.js", "utf8");
+            const m = src.match(/^\/\/\s+@version\s+([\d.]+)\s*$/m);
+            if (!m) { console.error("无法从 userscript/src/entry/panel.js 读取 @version"); process.exit(1); }
+            process.stdout.write(m[1]);
+          ')
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，跳过发布。"
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "准备发布新版本 ${TAG}。"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: github.repository == 'MuYukk1/Webbin' && needs.check.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: 校验油猴脚本并运行全部测试
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: 测试并打包浏览器扩展
+        working-directory: extension
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+          npm run build
+
+      - name: 创建 GitHub Release 并上传产物
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          EXT_ZIP="extension/dist/webbin-browser-extension-${TAG}.zip"
+          USERSCRIPT="userscript/webbin.user.js"
+          test -f "${EXT_ZIP}"
+          test -f "${USERSCRIPT}"
+
+          PREV_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -Fxv "${TAG}" | head -n 1 || true)"
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "### 下载说明"
+            echo "- **浏览器扩展（Chrome / Edge）**：下载 \`webbin-browser-extension-${TAG}.zip\`，解压后在扩展管理页开启「开发者模式」并「加载已解压的扩展程序」。详见 [扩展说明](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/extension/README.md)。"
+            echo "- **油猴脚本（Tampermonkey）**：下载 \`webbin.user.js\` 导入，或直接从已部署的 Cloudflare Worker 地址 \`/userscript.user.js\` 安装/更新。"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              echo "### 更新记录（${PREV_TAG} → ${TAG}）"
+              git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:"- %s (%h)"
+              echo ""
+              echo ""
+              echo "**完整对比**：https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
+            fi
+          } > "${NOTES_FILE}"
+
+          gh release create "${TAG}" \
+            "${EXT_ZIP}" \
+            "${USERSCRIPT}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Webbin ${TAG}" \
+            --notes-file "${NOTES_FILE}"

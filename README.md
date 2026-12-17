@@ -32,8 +32,8 @@
 
 | 入口 | 安装 | 资料保存在 |
 | --- | --- | --- |
-| 桌面 Chrome / Edge | 按[扩展说明](extension/README.md)解压并加载 ZIP | 当前浏览器配置文件中的 IndexedDB |
-| 油猴脚本 | 安装 Tampermonkey，打开 [安装脚本](userscript/webbin.user.js) 的 Raw 文件，或在管理面板从本机导入这个文件 | 当前脚本管理器的 GM 存储 |
+| 桌面 Chrome / Edge 浏览器扩展 | 从 [GitHub Releases](https://github.com/MuYukk1/Webbin/releases/latest) 下载 `webbin-browser-extension-v版本号.zip`，按[扩展说明](extension/README.md)解压并加载 | 当前浏览器配置文件中的 IndexedDB |
+| 油猴脚本 | 安装 Tampermonkey，从 [GitHub Releases](https://github.com/MuYukk1/Webbin/releases/latest) 下载 `webbin.user.js`，或打开[安装脚本](userscript/webbin.user.js)的 Raw 文件导入 | 当前脚本管理器的 GM 存储 |
 
 同一浏览器一般只安装一种入口，以免出现两个悬浮按钮。登录 B 站后再尝试获取需要登录的字幕。脚本本地模式可在不同网站打开同一份列表。手机端的大批量任务请先小规模试用，油猴管理器自身的存储开销因设备而异。
 
