@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.10.2
+// @version      0.11.0
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -2469,7 +2469,9 @@
       onProgress && onProgress(all.length);
       return all;
     }
-    async function comments(vp, maxMain = 100, onProgress) {
+    async function comments(vp, maxMain = 100, onProgress, opts = {}) {
+      const includeReplies = opts.includeReplies !== false;
+      const maxReplies = Number.isFinite(opts.maxRepliesPerComment) ? Math.max(0, opts.maxRepliesPerComment) : Infinity;
       const v = await getView(vp);
       let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
       if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
@@ -2484,18 +2486,28 @@
       }
       if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
       let replyTotal = 0;
-      const needFull = uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length);
+      const needFull = includeReplies && maxReplies > 0 ? uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length) : [];
       for (let i = 0; i < needFull.length; i++) {
         const r = needFull[i];
         const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
         if (full.length) {
           const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
           const extra = (r.replies || []).filter((s) => !seenSub.has(s.rpid_str || String(s.rpid)));
-          r.replies = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
+          const merged = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
+          r.replies = Number.isFinite(maxReplies) ? merged.slice(0, maxReplies) : merged;
           r.fullReplies = true;
           replyTotal += r.replies.length;
         }
         if (onProgress) onProgress(`楼中楼 ${i + 1}/${needFull.length}(已取 ${replyTotal} 条回复)`);
+      }
+      if (!includeReplies) {
+        for (const r of uniq) {
+          r.replies = [];
+        }
+      } else if (Number.isFinite(maxReplies)) {
+        for (const r of uniq) {
+          if (Array.isArray(r.replies) && r.replies.length > maxReplies) r.replies = r.replies.slice(0, maxReplies);
+        }
       }
       const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));
       const head = biliItemHeader(v, [
@@ -4106,41 +4118,89 @@
 
   // ---------- 面板 ----------
 
-  // 版本信息:当前版本号 + 对照 Worker 自身的脚本路由是否最新(结果缓存 10 分钟)
-  // 更新源 = 已配置的 Worker 地址 + /userscript.user.js(Worker 托管脚本,部署即最新)
-  const updateUrl = () => {
-    const base = ($storage.get().worker || "").replace(/\/+$/, "");
-    return base ? base + "/userscript.user.js" : "";
-  };
+  // 版本信息:油猴连云端时对照已连接 Worker 的 /userscript.user.js;扩展对照 GitHub Releases
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.10.2";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.11.0";
+  const RELEASE_PAGE_URL = "https://github.com/MuYukk1/Webbin/releases/latest";
+  const RELEASE_API_URL = "https://api.github.com/repos/MuYukk1/Webbin/releases/latest";
   let versionCache = null;
 
   function renderVersionFooter(el, v) {
-    el.replaceChildren(`Webbin v${SCRIPT_VERSION} · `);
-    if (v.mode === "latest") {
-      el.append("✓ 已是最新");
-    } else if (v.mode === "old") {
+    const prefix = v.isExtension ? `Webbin 浏览器扩展 v${SCRIPT_VERSION}` : `Webbin v${SCRIPT_VERSION}`;
+    el.style.setProperty("color", C.sub);
+    if (v.mode === "old" && v.latest && v.url) {
+      el.replaceChildren(`${prefix} · `);
       const a = h("span", { color: C.accent, cursor: "pointer", "text-decoration": "underline" },
         `可更新 → v${v.latest}`);
-      a.title = "点击打开脚本页安装;也可在油猴菜单 → 管理面板 → 实用工具 → 从 URL 安装";
-      a.addEventListener("click", () => { const u = updateUrl(); if (u) window.open(u, "_blank"); });
+      a.title = v.isExtension
+        ? "点击前往 GitHub Releases 下载新版浏览器扩展压缩包"
+        : "点击打开脚本安装页覆盖更新";
+      a.addEventListener("click", () => window.open(v.url, "_blank"));
       el.append(a);
-    } else if (v.mode === "noworker") {
-      el.append("未配置 Worker 地址");
+    } else if (v.mode === "latest" && !v.isExtension) {
+      el.replaceChildren(`${prefix} · ✓ 已是最新`);
     } else {
-      el.append("检查更新失败");
+      el.replaceChildren(prefix);
     }
   }
 
   function initVersionFooter(el) {
+    el.style.setProperty("color", C.sub);
     if (localMode) {
       el.replaceChildren(`Webbin 浏览器扩展 v${SCRIPT_VERSION}`);
-      el.style.setProperty("color", C.sub);
+      const cached = GM_getValue("ext_release_check_v1", null);
+      if (cached && cached.latest && Date.now() - (cached.at || 0) < 6 * 60 * 60 * 1000) {
+        renderVersionFooter(el, {
+          isExtension: true,
+          latest: cached.latest,
+          url: RELEASE_PAGE_URL,
+          mode: cmpVersion(cached.latest, SCRIPT_VERSION) > 0 ? "old" : "latest",
+        });
+        return;
+      }
+      gmRequest(RELEASE_API_URL, { anonymous: true, timeout: 8000 })
+        .then((r) => {
+          const data = JSON.parse(r.responseText || "{}");
+          const tag = String(data.tag_name || "").replace(/^v/i, "").trim();
+          if (!/^\d+(?:\.\d+)+$/.test(tag)) return;
+          try { GM_setValue("ext_release_check_v1", { at: Date.now(), latest: tag }); } catch {}
+          if (el.isConnected) {
+            renderVersionFooter(el, {
+              isExtension: true,
+              latest: tag,
+              url: RELEASE_PAGE_URL,
+              mode: cmpVersion(tag, SCRIPT_VERSION) > 0 ? "old" : "latest",
+            });
+          }
+        })
+        .catch(() => {});
       return;
     }
+
     el.replaceChildren(`Webbin v${SCRIPT_VERSION}`);
-    el.style.setProperty("color", C.sub);
+    library?.info?.().then((info) => {
+      if (!info?.connected || !info?.endpoint) return;
+      const endpoint = String(info.endpoint).replace(/\/+$/, "");
+      const url = endpoint + "/userscript.user.js";
+      if (versionCache && versionCache.endpoint === endpoint && Date.now() - versionCache.at < 10 * 60 * 1000) {
+        if (el.isConnected) renderVersionFooter(el, versionCache);
+        return;
+      }
+      gmRequest(url, { anonymous: true, timeout: 8000 })
+        .then((r) => {
+          const m = (r.responseText || "").match(/@version\s+([0-9][0-9.]*)/);
+          if (!m) return;
+          versionCache = {
+            at: Date.now(),
+            endpoint,
+            url,
+            latest: m[1],
+            mode: cmpVersion(m[1], SCRIPT_VERSION) > 0 ? "old" : "latest",
+          };
+          if (el.isConnected) renderVersionFooter(el, versionCache);
+        })
+        .catch(() => {});
+    }).catch(() => {});
   }
 
   function togglePanel() {

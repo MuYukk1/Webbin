@@ -12,41 +12,99 @@
   <main>
     <header>
       <img src="icon.png" width="48" height="48" alt="">
-      <span>Webbin 浏览器扩展</span>
+      <div class="brand-text">
+        <span>Webbin 浏览器扩展</span>
+        <p class="subtitle">AI 模型、Cloudflare 云端同步与桌面 MCP 桥接设置</p>
+      </div>
     </header>
-    <h1>AI 设置</h1>
-    <p class="intro">连接一个兼容 OpenAI 接口的模型，用它总结收藏或回答关于资料的问题。</p>
-    <form aria-label="模型服务配置">
-      <label for="api-base">API 地址</label>
-      <input id="api-base" type="url" autocomplete="off" placeholder="https://api.deepseek.com/v1">
-      <label for="api-key">API Key</label>
-      <input id="api-key" type="password" autocomplete="new-password" aria-describedby="key-note">
-      <p id="key-note" class="hint">密钥保存在此浏览器的扩展数据中。</p>
-      <div class="field-heading">
-        <label for="model">模型</label>
-        <button type="button" id="refresh-models">读取模型列表</button>
+    <div class="bento-layout">
+      <div class="bento-col">
+        <section id="mcp" class="bento-card">
+          <div class="card-head">
+            <h2>桌面 MCP 桥接</h2>
+            <p class="intro">允许本机 AI 助手（Antigravity、Claude、Cursor 等）检索收藏或借浏览器登录态抓取网页与 B 站内容。默认关闭，凭据仅留在你本机。</p>
+          </div>
+          <form id="mcp-form" aria-label="桌面 MCP 桥接配置">
+            <label class="toggle-row" for="mcp-enabled">
+              <input id="mcp-enabled" type="checkbox">
+              <span>开启桌面 MCP 桥接</span>
+            </label>
+            <div class="two-col">
+              <div>
+                <label for="mcp-port">本机端口</label>
+                <input id="mcp-port" type="number" min="1024" max="65535" value="21891" autocomplete="off">
+              </div>
+              <div>
+                <label for="mcp-token">本机配对码</label>
+                <input id="mcp-token" type="password" autocomplete="new-password" placeholder="运行 --pair 获取">
+              </div>
+            </div>
+            <label class="toggle-row" for="mcp-cloud-fallback">
+              <input id="mcp-cloud-fallback" type="checkbox">
+              <span>允许关闭浏览器后由本机 MCP 只读查询云端收藏</span>
+            </label>
+            <p class="hint">勾选后仅将右侧已连接的 Cloudflare 同步到本机 <code>~/.webbin/mcp-bridge.json</code>，不写入 <code>mcp.json</code>；取消或撤销即清除。</p>
+            <div class="actions">
+              <button type="submit">保存并连接</button>
+              <button type="button" id="mcp-revoke" class="danger-btn">撤销授权</button>
+              <p class="hint" id="mcp-result" role="status" aria-live="polite"></p>
+            </div>
+          </form>
+        </section>
+        <section id="mcp-guide" class="bento-card bento-fill">
+          <div class="card-head">
+            <h2>快速接入</h2>
+            <p class="intro">本机多个 AI 客户端共用同一配对码与桥接端口，无需重复配置。</p>
+          </div>
+          <ol class="guide-list">
+            <li>终端运行获取本机配对码并粘贴到上方：<br><code>node integrations/mcp/server.mjs --pair</code></li>
+            <li>在各 AI 客户端的 MCP 配置中填入无密钥命令：<br><code>node &lt;仓库路径&gt;/integrations/mcp/server.mjs</code></li>
+            <li>可选：把 <code>integrations/skill/SKILL.md</code> 放进客户端技能目录，获得自动先查库与预算控制。</li>
+          </ol>
+        </section>
       </div>
-      <input id="model" list="models" autocomplete="off" placeholder="填写模型名或读取模型列表">
-      <datalist id="models"></datalist>
-      <div class="actions">
-        <button type="submit">保存设置</button>
-        <p id="feedback" role="status" aria-live="polite"></p>
+      <div class="bento-col">
+        <section id="ai" class="bento-card">
+          <div class="card-head">
+            <h1>AI 设置</h1>
+            <p class="intro">连接兼容 OpenAI 接口的模型，用于总结收藏或知识库对话。</p>
+          </div>
+          <form id="ai-form" aria-label="模型服务配置">
+            <label for="api-base">API 地址</label>
+            <input id="api-base" type="url" autocomplete="off" placeholder="https://api.deepseek.com/v1">
+            <label for="api-key">API Key</label>
+            <input id="api-key" type="password" autocomplete="new-password" aria-describedby="key-note">
+            <p id="key-note" class="hint">密钥仅保存在此浏览器的扩展数据中。</p>
+            <div class="field-heading">
+              <label for="model">模型</label>
+              <button type="button" id="refresh-models">读取模型列表</button>
+            </div>
+            <input id="model" list="models" autocomplete="off" placeholder="填写模型名或读取模型列表">
+            <datalist id="models"></datalist>
+            <div class="actions">
+              <button type="submit">保存设置</button>
+              <p id="feedback" role="status" aria-live="polite"></p>
+            </div>
+          </form>
+        </section>
+        <section id="cloud" class="bento-card">
+          <div class="card-head">
+            <h2>Cloudflare</h2>
+            <p class="intro">未连接时仅保存在本机。连接后新收藏自动多端同步，云端条目直接出现在「已保存」中。</p>
+          </div>
+          <form id="cloud-form" aria-label="云端服务配置">
+            <label for="endpoint">Worker 根地址</label>
+            <input id="endpoint" type="url" required autocomplete="off" placeholder="https://webbin.example.workers.dev">
+            <label for="cloud-key">Worker 口令</label>
+            <input id="cloud-key" type="password" required autocomplete="new-password">
+            <div class="actions">
+              <button type="submit">验证并连接</button>
+              <p class="hint" id="cloud-result" role="status" aria-live="polite"></p>
+            </div>
+          </form>
+        </section>
       </div>
-    </form>
-    <section id="cloud">
-      <h2>Cloudflare</h2>
-      <p>未连接时收藏仅保存在本机。验证连接后，新收藏自动归入当前账号并多端同步，云端资料会直接出现在「已保存」中。</p>
-      <form id="cloud-form" aria-label="云端服务配置">
-        <label for="endpoint">Worker 根地址</label>
-        <input id="endpoint" type="url" required autocomplete="off" placeholder="https://webbin.example.workers.dev">
-        <label for="cloud-key">Worker 口令</label>
-        <input id="cloud-key" type="password" required autocomplete="new-password">
-        <div class="actions">
-          <button type="submit">验证并连接</button>
-          <p class="hint" id="cloud-result" role="status" aria-live="polite"></p>
-        </div>
-      </form>
-    </section>
+    </div>
   </main>
 </body>
 </html>

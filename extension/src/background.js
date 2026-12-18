@@ -45,3 +45,16 @@ chrome.action.onClicked.addListener(async (tab) => {
     await chrome.tabs.create({ url: chrome.runtime.getURL("settings.html") });
   }
 });
+
+async function autoStartBridgeIfEnabled() {
+  try {
+    const stored = await chrome.storage.local.get("mcp_bridge_v1");
+    if (stored?.mcp_bridge_v1?.enabled && stored?.mcp_bridge_v1?.pairToken) {
+      starting ??= startService().finally(() => { starting = undefined; });
+      await starting;
+    }
+  } catch {}
+}
+
+chrome.runtime.onStartup.addListener(autoStartBridgeIfEnabled);
+chrome.runtime.onInstalled.addListener(autoStartBridgeIfEnabled);

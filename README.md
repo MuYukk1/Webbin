@@ -96,6 +96,7 @@
   - **API Key** 由对应模型服务提供。油猴脚本会将它安全存入你的 Worker KV（前端仅回显掩码），浏览器扩展会保存在本机扩展存储中。请保护好 Worker 口令和浏览器配置文件。
   - 点保存后，点一下「刷新模型列表」，选好你要用的模型再保存，就能在列表里点「总结」，或者去「对话」标签页里向你的收集箱提问了。
 - **管理分组**：东西存多了可以建不同的分组（比如“技术文章”、“菜谱”、“待看视频”），在「对话」提问时也可以指定只让 AI 翻某几个分组或某几篇资料。
+- **桌面 AI 助手接入（MCP + Skill）**：搭配 Webbin 浏览器扩展，可让 Antigravity、Claude Desktop、Cursor、Codex 等 AI 助手通过本机桥接检索收藏、借浏览器登录态抓取网页与 B 站字幕/评论或运行批量任务，无需把任何 Token 写入 `mcp.json`。详见 [`integrations/mcp/README.md`](integrations/mcp/README.md) 与 [`integrations/skill/SKILL.md`](integrations/skill/SKILL.md)。
 
 ---
 

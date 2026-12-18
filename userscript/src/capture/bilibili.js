@@ -149,7 +149,9 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
   }
 
   // 按热度抓主楼评论(含接口附带的楼中楼前几条),最多 100 条
-  async function comments(vp, maxMain = 100, onProgress) {
+  async function comments(vp, maxMain = 100, onProgress, opts = {}) {
+    const includeReplies = opts.includeReplies !== false;
+    const maxReplies = Number.isFinite(opts.maxRepliesPerComment) ? Math.max(0, opts.maxRepliesPerComment) : Infinity;
     const v = await getView(vp);
     let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
     if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
@@ -165,7 +167,9 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
     if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
     // 楼中楼整楼抓取:内嵌预览装不下(r.count > 3)的主楼,翻页拉全回复
     let replyTotal = 0;
-    const needFull = uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length);
+    const needFull = includeReplies && maxReplies > 0
+      ? uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length)
+      : [];
     for (let i = 0; i < needFull.length; i++) {
       const r = needFull[i];
       const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
@@ -173,11 +177,19 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
         // 去掉与内嵌预览重复的,楼中楼按时间正序展示
         const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
         const extra = (r.replies || []).filter((s) => !seenSub.has(s.rpid_str || String(s.rpid)));
-        r.replies = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
+        const merged = [...full, ...extra].sort((a, b) => (a.ctime || 0) - (b.ctime || 0));
+        r.replies = Number.isFinite(maxReplies) ? merged.slice(0, maxReplies) : merged;
         r.fullReplies = true;
         replyTotal += r.replies.length;
       }
       if (onProgress) onProgress(`楼中楼 ${i + 1}/${needFull.length}(已取 ${replyTotal} 条回复)`);
+    }
+    if (!includeReplies) {
+      for (const r of uniq) { r.replies = []; }
+    } else if (Number.isFinite(maxReplies)) {
+      for (const r of uniq) {
+        if (Array.isArray(r.replies) && r.replies.length > maxReplies) r.replies = r.replies.slice(0, maxReplies);
+      }
     }
     const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));
     const head = biliItemHeader(v, [

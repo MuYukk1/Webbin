@@ -1,13 +1,70 @@
+import { createMcpBridgeClient } from "./mcp-handler.js";
+
 const service = new Worker("local-service.js");
 const pending = new Map();
+const internalPending = new Map();
 
 service.onmessage = ({ data: { id, result, error } }) => {
+  const internal = internalPending.get(id);
+  if (internal) {
+    internalPending.delete(id);
+    if (error) internal.reject(new Error(error));
+    else internal.resolve(result);
+    return;
+  }
   const request = pending.get(id);
   if (!request) return;
   pending.delete(id);
   request.requests.delete(request.clientId);
   request.port.postMessage({ id: request.clientId, result, error });
 };
+
+function serviceCall(request, { signal, settingsPage = false } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error("已取消")); return; }
+    const id = crypto.randomUUID();
+    const onAbort = () => {
+      if (!internalPending.has(id)) return;
+      internalPending.delete(id);
+      service.postMessage({ id, cancel: true });
+      reject(new Error("已取消"));
+    };
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    internalPending.set(id, {
+      resolve: (val) => { signal?.removeEventListener?.("abort", onAbort); resolve(val); },
+      reject: (err) => { signal?.removeEventListener?.("abort", onAbort); reject(err); },
+    });
+    service.postMessage({ id, request, settingsPage });
+  });
+}
+
+const mcp = createMcpBridgeClient({
+  serviceCall,
+  version: chrome.runtime.getManifest?.().version || "0.11.0",
+});
+mcp.loadAndConnect().catch(() => {});
+
+chrome.runtime.onMessage.addListener((message, sender, respond) => {
+  if (sender.id !== chrome.runtime.id) return;
+  const fromSettings = sender.url?.split("#")[0] === chrome.runtime.getURL("settings.html");
+  if (!fromSettings) return;
+  if (message?.type === "webbin-local/mcp-status") {
+    respond({ ok: true, status: mcp.getStatus() });
+    return false;
+  }
+  if (message?.type === "webbin-local/mcp-save") {
+    mcp.updateConfig(message.config)
+      .then((status) => respond({ ok: true, status }))
+      .catch((err) => respond({ error: err.message }));
+    return true;
+  }
+  if (message?.type === "webbin-local/mcp-revoke") {
+    mcp.revoke()
+      .then((status) => respond({ ok: true, status }))
+      .catch((err) => respond({ error: err.message }));
+    return true;
+  }
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "webbin-local" || port.sender?.id !== chrome.runtime.id) return;

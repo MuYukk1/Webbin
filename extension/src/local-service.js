@@ -39,6 +39,12 @@ async function run(request, signal, settingsPage) {
     if (request.name === "configure" && !settingsPage) throw new Error("请在扩展设置页配置 Worker。");
     return library.action(request.name, request.payload);
   }
+  if (request.type === "mcp-cloud-creds") {
+    if (!settingsPage) throw new Error("仅限扩展内部授权读取云端兜底配置。");
+    const cfg = await library.uploads.config();
+    if (!cfg?.endpoint || !cfg?.token) return null;
+    return { endpoint: cfg.endpoint, token: cfg.token };
+  }
   if (request.type === "web") {
     const url = webUrl(request.url);
     const method = request.method || "GET";
