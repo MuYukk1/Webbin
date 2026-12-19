@@ -21,7 +21,7 @@ description: 通过 Webbin 桌面 MCP 桥接检索与阅读用户收藏库，或
    - **默认不写库**（`save: false`）；只有用户明确要求「保存/收藏/存进收集箱」时，才传 `save: true` 或调用 `save_item`。
 4. **批量抓取 UP 主视频或多网址**：
    - 涉及 UP 主投稿时，**先调用 `list_up_videos`** 确认时间范围与视频数量，再决定是否启动 `start_batch`（避免一次性抓几百条）。
-   - `start_batch` 返回 `job_id` 后，用 `get_batch_status` 查进度，用 `read_batch_results` 分页取回结果（控制 `limit` 与 `max_chars_per_item`），必要时用 `cancel_batch` 取消（已完成条目仍可读）。
+   - `start_batch` 返回 `job_id` 后，用 `get_batch_status` 查进度，用 `read_batch_results` 分页取回预览（控制 `limit` 与 `max_chars_per_item`），若某条 `truncated: true` 则用其 `index` 调用 `read_batch_item` 按 `cursor` 分段读完全文，必要时用 `cancel_batch` 取消（已完成条目仍可读）。
 
 ## 预算与安全边界
 

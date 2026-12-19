@@ -80,23 +80,25 @@ function paintMcpStatus(status) {
   mcpPort.value = String(status.port || 21891);
   mcpCloudFallback.checked = status.cloudFallback === true;
   if (status.hasPairToken) mcpToken.placeholder = "已保存配对码（更换时重新粘贴）";
-  else mcpToken.placeholder = "运行 node integrations/mcp/server.mjs --pair 获取";
+  else mcpToken.placeholder = "运行 --pair 获取";
   const map = {
     disabled: "未开启",
     connecting: "正在连接本机 MCP 服务…",
     connected: `已连接 127.0.0.1:${status.port}`,
     auth_error: status.error || "配对码无效",
-    disconnected: status.error || "等待本机 MCP 服务启动…",
+    pending_revoke: status.error || "扩展已停用，但本机 MCP 未运行，尚未确认清除云端凭据。可运行 node integrations/mcp/server.mjs --clear-cloud 立即清除。",
+    disconnected: status.pendingClearCloud
+      ? "已关闭云端兜底（等待本机 MCP 上线后自动清除，不影响本地配对）。"
+      : (status.error || "等待本机 MCP 服务启动…"),
   };
   mcpResult.textContent = map[status.state] || "未开启";
-  mcpResult.dataset.error = status.state === "auth_error" ? "true" : "false";
+  mcpResult.dataset.error = (status.state === "auth_error" || status.state === "pending_revoke") ? "true" : "false";
 }
 
 async function sendMcpMessage(msg) {
-  await chrome.runtime.sendMessage({ type: "webbin-local/start" });
   const reply = await chrome.runtime.sendMessage(msg);
   if (reply?.error) throw new Error(reply.error);
-  return reply?.status;
+  return reply;
 }
 
 mcpForm?.addEventListener("submit", async (event) => {
@@ -105,7 +107,7 @@ mcpForm?.addEventListener("submit", async (event) => {
   btn.disabled = true;
   mcpResult.textContent = "正在保存…";
   try {
-    const status = await sendMcpMessage({
+    const reply = await sendMcpMessage({
       type: "webbin-local/mcp-save",
       config: {
         enabled: mcpEnabled.checked,
@@ -115,8 +117,8 @@ mcpForm?.addEventListener("submit", async (event) => {
       },
     });
     mcpToken.value = "";
-    paintMcpStatus(status);
-    setTimeout(() => sendMcpMessage({ type: "webbin-local/mcp-status" }).then(paintMcpStatus).catch(() => {}), 800);
+    paintMcpStatus(reply?.status);
+    setTimeout(() => sendMcpMessage({ type: "webbin-local/mcp-status" }).then((r) => paintMcpStatus(r?.status)).catch(() => {}), 800);
   } catch (err) {
     mcpResult.textContent = err.message;
     mcpResult.dataset.error = "true";
@@ -128,10 +130,13 @@ mcpForm?.addEventListener("submit", async (event) => {
 mcpRevoke?.addEventListener("click", async () => {
   mcpRevoke.disabled = true;
   try {
-    const status = await sendMcpMessage({ type: "webbin-local/mcp-revoke" });
+    const reply = await sendMcpMessage({ type: "webbin-local/mcp-revoke" });
     mcpToken.value = "";
-    paintMcpStatus(status);
-    mcpResult.textContent = "已断开并清除本机 MCP 授权。";
+    paintMcpStatus(reply?.status);
+    if (reply?.confirmed !== false) {
+      mcpResult.textContent = "已断开并确认清除本机 MCP 授权。";
+      mcpResult.dataset.error = "false";
+    }
   } catch (err) {
     mcpResult.textContent = err.message;
     mcpResult.dataset.error = "true";
@@ -140,4 +145,4 @@ mcpRevoke?.addEventListener("click", async () => {
   }
 });
 
-sendMcpMessage({ type: "webbin-local/mcp-status" }).then(paintMcpStatus).catch(() => {});
+sendMcpMessage({ type: "webbin-local/mcp-status" }).then((r) => paintMcpStatus(r?.status)).catch(() => {});

@@ -2,7 +2,7 @@
 
 2026-12-16 · 规划基线为 `main` 的 `62f65c8` 和本机尚未提交的 v0.9.5 扩展工作区。下方代码评估和历史测试数字保留规划时的状态。
 
-**当前进度**　2026-12-18，已完成 `v0.11.0`：在 `v0.10.2` 统一账号空间同步的基础上，恢复了油猴与浏览器扩展左下角自动更新提醒，并完整交付 **P6 桌面 MCP 桥接与 Skill**（[`integrations/mcp/`](integrations/mcp/README.md) + [`integrations/skill/SKILL.md`](integrations/skill/SKILL.md)）：零依赖 `127.0.0.1` WebSocket 桥接、14 个 MCP 工具（收藏库检索/分段阅读、单条网页与 B 站字幕/评论/UP 列表抓取、异步批量任务及取消/分页取回）、扩展设置页「桌面 MCP 桥接」授权与可选关浏览器云端只读兜底。P4 真机验收和方案 B 保持后续安排。
+**当前进度**　2026-12-20，已完成 `v0.11.1`：修复 P6 桌面 MCP 评审发现的全部 7 项问题（含 P0 离屏文档 `chrome.storage` 兼容性、离线撤销授权待清除确认与 `--clear-cloud`/`--revoke` 本机入口、统一授权周期终止后台任务并阻断写入、端到端 `notifications/cancelled` 与超时取消、B 站楼中楼请求预算早停、批量长文 `read_batch_item` 分段读取、以及云端兜底摘要搜索），并在真实 Edge 浏览器加载实际打包的解压扩展完成端到端验收；同时为浏览器扩展 ZIP 加入固定公钥 `key`（固定扩展 ID `iclanphficcnfldmdhoblofjbccgmbeo`），避免换目录更新时重复安装或丢失配置。P4 手机端真机验收和方案 B 保持后续安排。
 
 **已完成后补充项**
 - [x] 恢复油猴面板左下角对接当前已连接 Worker 的 `/userscript.user.js` 自动更新检查（未连云端不发请求），并为浏览器扩展左下角增加 GitHub Releases 新版提醒。

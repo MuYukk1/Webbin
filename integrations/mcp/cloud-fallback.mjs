@@ -25,6 +25,24 @@ export function createCloudFallback(getConfig, fetchImpl = globalThis.fetch) {
     },
     async searchSaved({ query = "", group_id = "all", kind = "all", limit = 20, offset = 0 } = {}) {
       const { items = [] } = await request("/api/items");
+      // 若远端 Worker 仍是旧版 /api/items（不含 summary 字段）但有 has_summary，补拉轻量 /api/kb/metadata 摘要
+      const needsMeta = items.some((it) => it.has_summary && !it.summary);
+      let summaryById = null;
+      if (needsMeta) {
+        summaryById = new Map();
+        try {
+          let cursor = "";
+          for (let page = 0; page < 20; page++) {
+            const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}&limit=100` : "?limit=100";
+            const meta = await request("/api/kb/metadata" + qs);
+            for (const row of meta.items || []) {
+              if (row.id && row.summary) summaryById.set(row.id, String(row.summary));
+            }
+            if (!meta.next_cursor) break;
+            cursor = meta.next_cursor;
+          }
+        } catch { /* 旧接口不可用时降级继续搜标题与站点 */ }
+      }
       const q = String(query || "").trim().toLowerCase();
       const filtered = items.filter((it) => {
         if (group_id && group_id !== "all" && (it.group_id || "default") !== group_id) return false;
@@ -33,7 +51,8 @@ export function createCloudFallback(getConfig, fetchImpl = globalThis.fetch) {
           if (k !== kind) return false;
         }
         if (q) {
-          const hay = `${it.title || ""}\n${it.site || ""}\n${it.url || ""}\n${it.summary || ""}`.toLowerCase();
+          const sum = it.summary || summaryById?.get(it.id) || "";
+          const hay = `${it.title || ""}\n${it.site || ""}\n${it.url || ""}\n${sum}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -50,7 +69,7 @@ export function createCloudFallback(getConfig, fetchImpl = globalThis.fetch) {
         group_id: it.group_id || "default",
         created_at: it.created_at,
         has_content: Boolean(it.has_content ?? it.content),
-        summary: String(it.summary || "").slice(0, 320),
+        summary: String(it.summary || summaryById?.get(it.id) || "").slice(0, 320),
       }));
       return {
         total: filtered.length,

@@ -130,6 +130,7 @@ export async function collection(KV, method, path, body, params) {
         group_id: resolveGroup(it),
         created_at: it.created_at,
         has_summary: !!it.summary,
+        summary: it.summary ? String(it.summary).slice(0, 320) : "",
         has_content: !!it.content,
         status: it.status,
         archive: it.archive,

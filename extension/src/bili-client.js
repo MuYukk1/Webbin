@@ -197,6 +197,7 @@ export function createBiliClient({ webFetch }) {
     return cap.comments(ref, safeMain, null, {
       includeReplies: Boolean(includeReplies),
       maxRepliesPerComment: safeReplies,
+      signal,
     });
   }
 

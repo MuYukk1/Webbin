@@ -20,6 +20,7 @@ node integrations/mcp/server.mjs --pair
 首次运行会自动在 `~/.webbin/mcp-bridge.json` 生成一把本机随机配对码并启动 `127.0.0.1:21891` 桥接服务。
 
 > 需要重置配对码时运行：`node integrations/mcp/server.mjs --rotate`
+> 如需在浏览器关闭时立即清除本机云端兜底凭据：`node integrations/mcp/server.mjs --clear-cloud`（或 `--revoke` 同时作废配对码）
 
 ### 2. 在浏览器扩展中开启桥接
 

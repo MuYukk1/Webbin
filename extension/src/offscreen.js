@@ -40,27 +40,37 @@ function serviceCall(request, { signal, settingsPage = false } = {}) {
 
 const mcp = createMcpBridgeClient({
   serviceCall,
-  version: chrome.runtime.getManifest?.().version || "0.11.0",
+  version: chrome.runtime.getManifest?.().version || "0.11.1",
+  onRevokeConfirmed: () => {
+    chrome.runtime.sendMessage({ type: "webbin-local/mcp-revoke-confirmed" }).catch(() => {});
+  },
+  onCloudCleared: () => {
+    chrome.runtime.sendMessage({ type: "webbin-local/mcp-cloud-cleared" }).catch(() => {});
+  },
 });
-mcp.loadAndConnect().catch(() => {});
+
+// Offscreen document only uses chrome.runtime (never chrome.storage); load config from background SW.
+chrome.runtime.sendMessage({ type: "webbin-local/mcp-load-config" })
+  .then((reply) => {
+    if (reply?.config) return mcp.applyConfig(reply.config);
+  })
+  .catch(() => {});
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender.id !== chrome.runtime.id) return;
-  const fromSettings = sender.url?.split("#")[0] === chrome.runtime.getURL("settings.html");
-  if (!fromSettings) return;
-  if (message?.type === "webbin-local/mcp-status") {
+  if (message?.type === "webbin-local/offscreen-mcp-status") {
     respond({ ok: true, status: mcp.getStatus() });
     return false;
   }
-  if (message?.type === "webbin-local/mcp-save") {
-    mcp.updateConfig(message.config)
-      .then((status) => respond({ ok: true, status }))
+  if (message?.type === "webbin-local/offscreen-mcp-apply") {
+    mcp.applyConfig(message.config)
+      .then((res) => respond({ ok: true, ...res }))
       .catch((err) => respond({ error: err.message }));
     return true;
   }
-  if (message?.type === "webbin-local/mcp-revoke") {
-    mcp.revoke()
-      .then((status) => respond({ ok: true, status }))
+  if (message?.type === "webbin-local/offscreen-mcp-revoke") {
+    mcp.revoke(message.prevConfig)
+      .then((res) => respond({ ok: true, ...res }))
       .catch((err) => respond({ error: err.message }));
     return true;
   }

@@ -87,10 +87,11 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
     };
   }
 
-  async function fetchCommentsMain(v, maxMain) {
+  async function fetchCommentsMain(v, maxMain, signal) {
     const main = [];
     let top = null, allCount = 0, offset = "";
     for (let i = 0; i < 10 && main.length < maxMain; i++) {
+      signal?.throwIfAborted?.();
       let data;
       try {
         data = await biliApi("/x/v2/reply/main", {
@@ -114,10 +115,11 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
   }
 
   // 旧版接口兜底:普通分页;未登录时可能只有部分数据,楼中楼同样内嵌在前几条
-  async function fetchCommentsLegacy(v, maxMain) {
+  async function fetchCommentsLegacy(v, maxMain, signal) {
     const main = [];
     let allCount = 0;
     for (let pn = 1; pn <= 10 && main.length < maxMain; pn++) {
+      signal?.throwIfAborted?.();
       const data = await biliApi("/x/v2/reply", { type: 1, oid: v.aid, sort: 2, pn, ps: 20 });
       if (data.page && data.page.count) allCount = data.page.count;
       const replies = data.replies || [];
@@ -127,13 +129,16 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
     return { main, top: null, allCount, legacy: true };
   }
 
-  // 楼中楼接口:按 root 分页拉取某条主楼下的全部回复
-  async function fetchReplies(v, root, onProgress) {
+  // 楼中楼接口:按 root 分页拉取某条主楼下的回复,严格遵守 maxReplies 预算与取消信号
+  async function fetchReplies(v, root, onProgress, maxReplies = Infinity, signal) {
     const all = [];
-    for (let pn = 1; pn <= 20; pn++) {
+    if (maxReplies <= 0) return all;
+    const ps = Number.isFinite(maxReplies) ? Math.min(20, Math.max(1, maxReplies)) : 20;
+    for (let pn = 1; pn <= 20 && all.length < maxReplies; pn++) {
+      signal?.throwIfAborted?.();
       let data;
       try {
-        data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps: 20 });
+        data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps });
       } catch (e) {
         if (e.code === -352) break;
         throw e;
@@ -142,19 +147,22 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
       if (!replies.length) break;
       all.push(...replies);
       const count = (data.page && data.page.count) || all.length;
-      if (all.length >= count) break;
+      if (all.length >= count || all.length >= maxReplies) break;
     }
-    onProgress && onProgress(all.length);
-    return all;
+    const capped = Number.isFinite(maxReplies) ? all.slice(0, maxReplies) : all;
+    onProgress && onProgress(capped.length);
+    return capped;
   }
 
   // 按热度抓主楼评论(含接口附带的楼中楼前几条),最多 100 条
   async function comments(vp, maxMain = 100, onProgress, opts = {}) {
     const includeReplies = opts.includeReplies !== false;
     const maxReplies = Number.isFinite(opts.maxRepliesPerComment) ? Math.max(0, opts.maxRepliesPerComment) : Infinity;
+    const signal = opts.signal;
+    signal?.throwIfAborted?.();
     const v = await getView(vp);
-    let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
-    if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
+    let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain, signal);
+    if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain, signal));
     const seen = new Set();
     const uniq = [];
     for (const r of (top ? [top, ...main] : main)) {
@@ -165,14 +173,19 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
       if (uniq.length >= maxMain) break;
     }
     if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
-    // 楼中楼整楼抓取:内嵌预览装不下(r.count > 3)的主楼,翻页拉全回复
+    // 楼中楼抓取:仅当已有内嵌预览条数不足预算(min(rcount, maxReplies))时才发分页请求
     let replyTotal = 0;
     const needFull = includeReplies && maxReplies > 0
-      ? uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length)
+      ? uniq.filter((r) => {
+        const embedded = (r.replies || []).length;
+        const wanted = Math.min(r.rcount || 0, maxReplies);
+        return embedded < wanted;
+      })
       : [];
     for (let i = 0; i < needFull.length; i++) {
+      signal?.throwIfAborted?.();
       const r = needFull[i];
-      const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
+      const full = await fetchReplies(v, r.rpid_str || String(r.rpid), null, maxReplies, signal);
       if (full.length) {
         // 去掉与内嵌预览重复的,楼中楼按时间正序展示
         const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
@@ -188,7 +201,10 @@ export function createBiliCapture({ getView, biliApi, gmRequest, isGuest }) {
       for (const r of uniq) { r.replies = []; }
     } else if (Number.isFinite(maxReplies)) {
       for (const r of uniq) {
-        if (Array.isArray(r.replies) && r.replies.length > maxReplies) r.replies = r.replies.slice(0, maxReplies);
+        if (Array.isArray(r.replies) && r.replies.length > maxReplies) {
+          r.replies = r.replies.slice(0, maxReplies);
+          r.fullReplies = true;
+        }
       }
     }
     const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));

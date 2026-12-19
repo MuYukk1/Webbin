@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { clearCloudFallback, ensureConfig, loadConfig, saveCloudFallback } from "./config.mjs";
+import { clearCloudFallback, ensureConfig, loadConfig, rotatePairToken, saveCloudFallback } from "./config.mjs";
 import { createCloudFallback } from "./cloud-fallback.mjs";
 import { safeEqual, upgradeWebSocket } from "./ws.mjs";
 
-const VERSION = "0.11.0";
+const VERSION = "0.11.1";
+export const PROTOCOL_VERSION = 2;
 const HEARTBEAT_MS = 20000;
 const AUTH_TIMEOUT_MS = 5000;
 const RPC_TIMEOUT_MS = 180000;
@@ -28,7 +29,7 @@ function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
   });
 }
 
-export async function startBridgeServer({ configDir, port: portOverride, fetchImpl } = {}) {
+export async function startBridgeServer({ configDir, port: portOverride, fetchImpl, rpcTimeoutMs = RPC_TIMEOUT_MS } = {}) {
   let cfg = ensureConfig(configDir);
   const listenPort = portOverride !== undefined ? portOverride : cfg.port;
   const fallback = createCloudFallback(() => loadConfig(configDir) || cfg, fetchImpl);
@@ -45,16 +46,33 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
     }
   }
 
-  function callExtension(method, params = {}, timeoutMs = RPC_TIMEOUT_MS) {
+  function cancelExtensionCall(id, reason = "请求已取消") {
+    if (!id) return false;
+    const entry = pendingRpc.get(id);
+    if (extConn && !extConn.closed) {
+      extConn.send({ type: "cancel", id, reason });
+    }
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingRpc.delete(id);
+      entry.reject(new Error(reason));
+      return true;
+    }
+    return false;
+  }
+
+  function callExtension(method, params = {}, { id = randomUUID(), timeoutMs = rpcTimeoutMs } = {}) {
     if (!extConn || extConn.closed) {
       const err = new Error("浏览器扩展未连接。请确认 Chrome / Edge 已打开，并在 Webbin 扩展设置页开启「桌面 MCP 桥接」。");
       err.code = "EXTENSION_OFFLINE";
       return Promise.reject(err);
     }
-    const id = randomUUID();
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingRpc.delete(id);
+        if (extConn && !extConn.closed) {
+          extConn.send({ type: "cancel", id, reason: "bridge timeout" });
+        }
         reject(new Error(`扩展执行 ${method} 超时`));
       }, timeoutMs);
       pendingRpc.set(id, { resolve, reject, timer });
@@ -67,7 +85,7 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
     });
   }
 
-  async function dispatch(method, params = {}) {
+  async function dispatch(method, params = {}, opts = {}) {
     cfg = loadConfig(configDir) || cfg;
     if (method === "webbin_status") {
       return {
@@ -94,7 +112,7 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
       );
     }
 
-    return callExtension(method, params);
+    return callExtension(method, params, opts);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -112,26 +130,90 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
       res.end(JSON.stringify({
         ok: true,
         version: VERSION,
+        protocolVersion: PROTOCOL_VERSION,
         extensionConnected: Boolean(extConn && !extConn.closed),
         extensionVersion: extInfo.version || "",
         cloudFallbackEnabled: Boolean(cfg.cloudFallback?.enabled),
       }));
       return;
     }
+    if (req.method === "POST" && url.pathname === "/shutdown") {
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true }));
+      setTimeout(() => {
+        if (extConn && !extConn.closed) extConn.close(1001, "bridge upgrading");
+        rejectAllPending("桥接服务正在重启升级");
+        server.close(() => { if (process.argv.includes("--daemon")) process.exit(0); });
+        server.closeAllConnections?.();
+      }, 20);
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/revoke") {
+      try {
+        const body = await readJsonBody(req);
+        if (body.clearCloud !== false) cfg = clearCloudFallback(configDir);
+        if (body.rotate === true) cfg = rotatePairToken(configDir);
+        if (extConn && !extConn.closed) {
+          extConn.send({ type: "auth_error", error: "配对码已在命令行重置或撤销，请重新配对。" });
+          extConn.close(4003, "revoked by CLI");
+        }
+        rejectAllPending("MCP 授权已在命令行撤销");
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, pairToken: body.rotate === true ? cfg.pairToken : undefined, cloudFallbackEnabled: Boolean(cfg.cloudFallback?.enabled) }));
+      } catch (err) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/cancel") {
+      try {
+        const body = await readJsonBody(req);
+        const cancelled = cancelExtensionCall(String(body?.id || ""), String(body?.reason || "请求已取消"));
+        res.writeHead(200);
+        res.end(JSON.stringify({ ok: true, cancelled }));
+      } catch (err) {
+        res.writeHead(400);
+        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/clear-cloud") {
+      cfg = clearCloudFallback(configDir);
+      res.writeHead(200);
+      res.end(JSON.stringify({ ok: true, cloudFallbackEnabled: false }));
+      return;
+    }
     if (req.method === "POST" && url.pathname === "/rpc") {
+      let callId = "";
+      let finished = false;
+      const onClose = () => {
+        if (!finished && callId) cancelExtensionCall(callId, "客户端连接已中断");
+      };
+      res.on("close", onClose);
       try {
         const body = await readJsonBody(req);
         if (!body || typeof body.method !== "string") {
+          finished = true;
           res.writeHead(400);
           res.end(JSON.stringify({ error: "missing method" }));
           return;
         }
-        const result = await dispatch(body.method, body.params || {});
-        res.writeHead(200);
-        res.end(JSON.stringify({ ok: true, result }));
+        callId = typeof body.id === "string" && body.id ? body.id : randomUUID();
+        const result = await dispatch(body.method, body.params || {}, { id: callId });
+        finished = true;
+        if (!res.writableEnded) {
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: true, result }));
+        }
       } catch (err) {
-        res.writeHead(200);
-        res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        finished = true;
+        if (!res.writableEnded) {
+          res.writeHead(200);
+          res.end(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+        }
+      } finally {
+        res.off("close", onClose);
       }
       return;
     }
@@ -169,6 +251,12 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
         }
         clearTimeout(authTimer);
         authed = true;
+        if (msg.pendingRevoke === true) {
+          cfg = clearCloudFallback(configDir);
+          conn.send({ type: "revoked", ok: true });
+          conn.close(1000, "pending revoke flushed");
+          return;
+        }
         if (extConn && extConn !== conn && !extConn.closed) {
           extConn.close(4000, "replaced by newer extension session");
         }
@@ -248,10 +336,12 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
     server,
     getConfig: () => loadConfig(configDir) || cfg,
     dispatch,
+    cancelExtensionCall,
     close: () => new Promise((resolve) => {
       if (extConn && !extConn.closed) extConn.close(1001, "bridge shutting down");
       rejectAllPending("桥接服务已关闭");
       server.close(() => resolve());
+      server.closeAllConnections?.();
     }),
   };
 }
@@ -271,7 +361,30 @@ export async function probeBridge(cfg) {
 
 export async function ensureBridgeRunning(configDir) {
   const cfg = ensureConfig(configDir);
-  if (await probeBridge(cfg)) return cfg;
+  const existing = await probeBridge(cfg);
+  if (existing) {
+    if ((existing.protocolVersion || 1) >= PROTOCOL_VERSION) return cfg;
+    // 旧版桥接进程协议不兼容：尝试优雅关闭并拉起新版；老进程不支持 /shutdown 时明确报错阻断
+    let stopped = false;
+    try {
+      const r = await fetch(`http://127.0.0.1:${cfg.port}/shutdown`, {
+        method: "POST",
+        headers: { "x-bridge-token": cfg.pairToken },
+        signal: AbortSignal.timeout(1500),
+      });
+      if (r.ok) {
+        for (let i = 0; i < 20; i++) {
+          await new Promise((res) => setTimeout(res, 100));
+          if (!(await probeBridge(cfg))) { stopped = true; break; }
+        }
+      }
+    } catch {}
+    if (!stopped) {
+      throw new Error(
+        `检测到旧版 Webbin 桥接进程 (v${existing.version || "未知"}) 仍在 127.0.0.1:${cfg.port} 运行，协议不兼容（缺少请求取消等保护）。请结束旧的 node 桥接进程后重试。`
+      );
+    }
+  }
   const selfPath = fileURLToPath(import.meta.url);
   const child = spawn(process.execPath, [selfPath, "--daemon"], {
     detached: true,
@@ -285,27 +398,49 @@ export async function ensureBridgeRunning(configDir) {
   child.unref();
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 100));
-    if (await probeBridge(cfg)) return cfg;
+    const h = await probeBridge(cfg);
+    if (h && (h.protocolVersion || 1) >= PROTOCOL_VERSION) return cfg;
   }
   throw new Error(`无法在 127.0.0.1:${cfg.port} 启动 Webbin 桥接服务。`);
 }
 
-export async function callBridge(method, params = {}, configDir) {
+export async function callBridge(method, params = {}, { configDir, id = randomUUID(), signal } = {}) {
   const cfg = await ensureBridgeRunning(configDir);
+  const timeoutSignal = AbortSignal.timeout(RPC_TIMEOUT_MS + 5000);
+  const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
   const resp = await fetch(`http://127.0.0.1:${cfg.port}/rpc`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
       "x-bridge-token": cfg.pairToken,
     },
-    body: JSON.stringify({ method, params }),
-    signal: AbortSignal.timeout(RPC_TIMEOUT_MS + 5000),
+    body: JSON.stringify({ id, method, params }),
+    signal: combined,
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || !data.ok) {
     throw new Error(data.error || `桥接调用失败 (HTTP ${resp.status})`);
   }
   return data.result;
+}
+
+export async function cancelBridgeCall(id, reason = "AI 请求已取消", configDir) {
+  const cfg = loadConfig(configDir);
+  if (!cfg) return false;
+  try {
+    const resp = await fetch(`http://127.0.0.1:${cfg.port}/cancel`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-bridge-token": cfg.pairToken,
+      },
+      body: JSON.stringify({ id, reason }),
+      signal: AbortSignal.timeout(2000),
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  }
 }
 
 if (process.argv.includes("--daemon")) {

@@ -11,6 +11,13 @@ const version = source.match(/^\/\/\s+@version\s+([\d.]+)\s*$/m)?.[1];
 const marker = "// ==/UserScript==";
 if (!version || !source.includes(marker)) throw new Error("无法读取 Webbin 脚本的版本或入口。");
 manifest.version = version;
+// 固定解压版扩展 ID（iclanphficcnfldmdhoblofjbccgmbeo），跨目录覆盖或换路径加载不丢配置与 IndexedDB；
+// 传 --store 构建商店提交包时自动省略 key 字段。
+const UNPACKED_PUBLIC_KEY =
+  "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuj7xY3KoVk02w3TwIpsq4FqkMX9fypNSzTfOilw/PLvLq34EtDoz0oXaeKDg5f9tc9K4xiDpBJL88QIg+aq6S073jWp+iMvXoO20m4m2Z70BuWWqrhQfW0TNYok3sN9ZCDrPx1sEF0WXN3WK1I4wrK1RuQZGBHOnP6ANUunLlRJSJ4SsiiQOXmIKcWb/7wEsHthmBfebe3fM23/PcplLrRqsB0A4CsFfSKN3gC9m+kNjFzfL/vsbPqOw7hz5U1RfP0kep9oHFavJDk/1hlnqgA6qCKp6pq5wqMrdUMK7Je+T/QTuwm8Q0aaWm0XmZS6q+pae2OhUWE6oSrCIJ96R7QIDAQAB";
+if (!process.argv.includes("--store")) {
+  manifest.key = UNPACKED_PUBLIC_KEY;
+}
 const body = source.slice(source.indexOf(marker) + marker.length)
   .replace('"__WEBBIN_VERSION__"', JSON.stringify(version))
   .replace("/* WEBBIN_RUNTIME */", "return { createStoragePanel, createBiliCapture };");

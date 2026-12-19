@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.11.0
+// @version      0.11.1
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*

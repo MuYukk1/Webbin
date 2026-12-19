@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.11.0
+// @version      0.11.1
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -179,6 +179,7 @@
           group_id: resolveGroup(it),
           created_at: it.created_at,
           has_summary: !!it.summary,
+          summary: it.summary ? String(it.summary).slice(0, 320) : "",
           has_content: !!it.content,
           status: it.status,
           archive: it.archive
@@ -2410,10 +2411,11 @@
         content: head.text + "\n\n" + lines.join("\n")
       };
     }
-    async function fetchCommentsMain(v, maxMain) {
+    async function fetchCommentsMain(v, maxMain, signal) {
       const main = [];
       let top = null, allCount = 0, offset = "";
       for (let i = 0; i < 10 && main.length < maxMain; i++) {
+        signal?.throwIfAborted?.();
         let data;
         try {
           data = await biliApi("/x/v2/reply/main", {
@@ -2438,10 +2440,11 @@
       }
       return { main, top, allCount, legacy: false };
     }
-    async function fetchCommentsLegacy(v, maxMain) {
+    async function fetchCommentsLegacy(v, maxMain, signal) {
       const main = [];
       let allCount = 0;
       for (let pn = 1; pn <= 10 && main.length < maxMain; pn++) {
+        signal?.throwIfAborted?.();
         const data = await biliApi("/x/v2/reply", { type: 1, oid: v.aid, sort: 2, pn, ps: 20 });
         if (data.page && data.page.count) allCount = data.page.count;
         const replies = data.replies || [];
@@ -2450,12 +2453,15 @@
       }
       return { main, top: null, allCount, legacy: true };
     }
-    async function fetchReplies(v, root, onProgress) {
+    async function fetchReplies(v, root, onProgress, maxReplies = Infinity, signal) {
       const all = [];
-      for (let pn = 1; pn <= 20; pn++) {
+      if (maxReplies <= 0) return all;
+      const ps = Number.isFinite(maxReplies) ? Math.min(20, Math.max(1, maxReplies)) : 20;
+      for (let pn = 1; pn <= 20 && all.length < maxReplies; pn++) {
+        signal?.throwIfAborted?.();
         let data;
         try {
-          data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps: 20 });
+          data = await biliApi("/x/v2/reply/reply", { type: 1, oid: v.aid, root, pn, ps });
         } catch (e) {
           if (e.code === -352) break;
           throw e;
@@ -2464,17 +2470,20 @@
         if (!replies.length) break;
         all.push(...replies);
         const count = data.page && data.page.count || all.length;
-        if (all.length >= count) break;
+        if (all.length >= count || all.length >= maxReplies) break;
       }
-      onProgress && onProgress(all.length);
-      return all;
+      const capped = Number.isFinite(maxReplies) ? all.slice(0, maxReplies) : all;
+      onProgress && onProgress(capped.length);
+      return capped;
     }
     async function comments(vp, maxMain = 100, onProgress, opts = {}) {
       const includeReplies = opts.includeReplies !== false;
       const maxReplies = Number.isFinite(opts.maxRepliesPerComment) ? Math.max(0, opts.maxRepliesPerComment) : Infinity;
+      const signal = opts.signal;
+      signal?.throwIfAborted?.();
       const v = await getView(vp);
-      let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain);
-      if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain));
+      let { main, top, allCount, legacy } = await fetchCommentsMain(v, maxMain, signal);
+      if (!main.length) ({ main, top, allCount, legacy } = await fetchCommentsLegacy(v, maxMain, signal));
       const seen = /* @__PURE__ */ new Set();
       const uniq = [];
       for (const r of top ? [top, ...main] : main) {
@@ -2486,10 +2495,15 @@
       }
       if (!uniq.length) throw new Error("没有抓到评论(接口返回为空)");
       let replyTotal = 0;
-      const needFull = includeReplies && maxReplies > 0 ? uniq.filter((r) => (r.rcount || 0) > (r.replies || []).length) : [];
+      const needFull = includeReplies && maxReplies > 0 ? uniq.filter((r) => {
+        const embedded = (r.replies || []).length;
+        const wanted = Math.min(r.rcount || 0, maxReplies);
+        return embedded < wanted;
+      }) : [];
       for (let i = 0; i < needFull.length; i++) {
+        signal?.throwIfAborted?.();
         const r = needFull[i];
-        const full = await fetchReplies(v, r.rpid_str || String(r.rpid));
+        const full = await fetchReplies(v, r.rpid_str || String(r.rpid), null, maxReplies, signal);
         if (full.length) {
           const seenSub = new Set(full.map((s) => s.rpid_str || String(s.rpid)));
           const extra = (r.replies || []).filter((s) => !seenSub.has(s.rpid_str || String(s.rpid)));
@@ -2506,7 +2520,10 @@
         }
       } else if (Number.isFinite(maxReplies)) {
         for (const r of uniq) {
-          if (Array.isArray(r.replies) && r.replies.length > maxReplies) r.replies = r.replies.slice(0, maxReplies);
+          if (Array.isArray(r.replies) && r.replies.length > maxReplies) {
+            r.replies = r.replies.slice(0, maxReplies);
+            r.fullReplies = true;
+          }
         }
       }
       const blocks = uniq.map((r, i) => fmtComment(r, i + 1, r === top));
@@ -4120,7 +4137,7 @@
 
   // 版本信息:油猴连云端时对照已连接 Worker 的 /userscript.user.js;扩展对照 GitHub Releases
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.11.0";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.11.1";
   const RELEASE_PAGE_URL = "https://github.com/MuYukk1/Webbin/releases/latest";
   const RELEASE_API_URL = "https://api.github.com/repos/MuYukk1/Webbin/releases/latest";
   let versionCache = null;

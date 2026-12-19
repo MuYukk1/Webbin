@@ -1,7 +1,6 @@
 import { Readability } from "@mozilla/readability";
 import { createBiliClient } from "./bili-client.js";
 
-const STORAGE_KEY = "mcp_bridge_v1";
 const MAX_BATCH_JOBS = 10;
 
 function sliceText(text, cursor = 0, maxChars = 12000) {
@@ -36,19 +35,49 @@ function parseArticleHtml(html, finalUrl) {
   return { url: finalUrl, title, site, content: text };
 }
 
-export function createMcpBridgeClient({ serviceCall, version }) {
+// Note: runs inside MV3 Offscreen Document where ONLY chrome.runtime is available (NO chrome.storage!).
+// All persistence is owned by background.js and passed in via applyConfig / onRevokeConfirmed.
+export function createMcpBridgeClient({ serviceCall, version, onRevokeConfirmed, onCloudCleared } = {}) {
   const bili = createBiliClient({
     webFetch: (url, signal) => serviceCall({ type: "web", url }, { signal }),
   });
 
   const jobs = new Map();
-  let config = { enabled: false, port: 21891, pairToken: "", cloudFallback: false };
+  const activeCalls = new Map();
+  let authEpoch = 0;
+  let fallbackSeq = 0;
+  let config = { enabled: false, port: 21891, pairToken: "", cloudFallback: false, pendingClearCloud: false, pendingRevoke: null };
   let ws = null;
-  let state = "disabled"; // disabled | connecting | connected | auth_error | disconnected
+  let wsAuthed = false;
+  let state = "disabled"; // disabled | connecting | connected | auth_error | disconnected | pending_revoke
   let lastError = "";
   let reconnectTimer = null;
   let reconnectDelay = 2000;
   let heartbeatTimer = null;
+  let revokeWaiters = [];
+  let cloudAckWaiters = [];
+
+  function assertAuthorized(epoch, signal) {
+    if (signal?.aborted) throw new Error("请求已取消");
+    if (!config.enabled || authEpoch !== epoch) {
+      throw new Error("MCP 授权已撤销，操作已终止");
+    }
+  }
+
+  function abortAllActiveTasks() {
+    authEpoch++;
+    for (const [id, ctrl] of activeCalls.entries()) {
+      try { ctrl.abort(); } catch {}
+      activeCalls.delete(id);
+    }
+    for (const job of jobs.values()) {
+      if (job.status === "running") {
+        try { job.controller.abort(); } catch {}
+        job.status = "cancelled";
+        job.finishedAt = Date.now();
+      }
+    }
+  }
 
   function pruneOldJobs() {
     if (jobs.size <= MAX_BATCH_JOBS) return;
@@ -60,7 +89,8 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     }
   }
 
-  async function saveToLibrary({ url, title, content = "", kind, type = "web", group_id = "default" }) {
+  async function saveToLibrary({ url, title, content = "", kind, type = "web", group_id = "default" }, { epoch, signal } = {}) {
+    if (epoch !== undefined) assertAuthorized(epoch, signal);
     const saved = await serviceCall({
       type: "api",
       method: "POST",
@@ -73,18 +103,20 @@ export function createMcpBridgeClient({ serviceCall, version }) {
         type: type === "bilibili" ? "bilibili" : "web",
         group_id: group_id || "default",
       },
-    });
+    }, { signal });
     return { id: saved.id, title: saved.title, group_id: saved.group_id, origin: saved.origin };
   }
 
-  async function runTool(method, params = {}) {
+  async function runTool(method, params = {}, { signal, epoch = authEpoch } = {}) {
+    assertAuthorized(epoch, signal);
+
     if (method === "list_groups") {
-      const { groups = [] } = await serviceCall({ type: "api", method: "GET", path: "/api/groups" });
+      const { groups = [] } = await serviceCall({ type: "api", method: "GET", path: "/api/groups" }, { signal });
       return { groups, source: "extension" };
     }
 
     if (method === "search_saved") {
-      const { items = [] } = await serviceCall({ type: "api", method: "GET", path: "/api/items" });
+      const { items = [] } = await serviceCall({ type: "api", method: "GET", path: "/api/items" }, { signal });
       const q = String(params.query || "").trim().toLowerCase();
       const gid = params.group_id || "all";
       const kind = params.kind || "all";
@@ -127,7 +159,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     if (method === "read_saved") {
       const id = String(params.id || "");
       if (!/^[a-f0-9]{32}$/.test(id)) throw new Error("请提供有效的 32 位条目 ID。");
-      const item = await serviceCall({ type: "api", method: "GET", path: "/api/item/" + id });
+      const item = await serviceCall({ type: "api", method: "GET", path: "/api/item/" + id }, { signal });
       return {
         id: item.id,
         title: item.title,
@@ -144,12 +176,13 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     }
 
     if (method === "save_item") {
-      return { saved: await saveToLibrary(params) };
+      return { saved: await saveToLibrary(params, { epoch, signal }) };
     }
 
     if (method === "extract_article") {
       const targetUrl = String(params.url || "").trim();
-      const r = await serviceCall({ type: "web", url: targetUrl });
+      const r = await serviceCall({ type: "web", url: targetUrl }, { signal });
+      assertAuthorized(epoch, signal);
       if (r.status >= 400) throw new Error(`网页返回 HTTP ${r.status}`);
       const article = parseArticleHtml(r.responseText, r.finalUrl || targetUrl);
       let saved = null;
@@ -161,7 +194,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
           kind: "web",
           type: "web",
           group_id: params.group_id,
-        });
+        }, { epoch, signal });
       }
       return {
         url: article.url,
@@ -173,11 +206,12 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     }
 
     if (method === "get_video_info") {
-      return bili.getVideoInfo(params.video, params.page || 1);
+      return bili.getVideoInfo(params.video, params.page || 1, signal);
     }
 
     if (method === "get_subtitle") {
-      const res = await bili.getSubtitle(params.video, params.page || 1);
+      const res = await bili.getSubtitle(params.video, params.page || 1, signal);
+      assertAuthorized(epoch, signal);
       let saved = null;
       if (params.save === true) {
         saved = await saveToLibrary({
@@ -187,7 +221,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
           kind: "subtitle",
           type: "bilibili",
           group_id: params.group_id,
-        });
+        }, { epoch, signal });
       }
       return {
         url: res.url,
@@ -203,7 +237,8 @@ export function createMcpBridgeClient({ serviceCall, version }) {
         maxMain: params.max_main ?? 30,
         includeReplies: params.include_replies !== false,
         maxRepliesPerComment: params.max_replies_per_comment ?? 5,
-      });
+      }, signal);
+      assertAuthorized(epoch, signal);
       let saved = null;
       if (params.save === true) {
         saved = await saveToLibrary({
@@ -213,7 +248,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
           kind: "comments",
           type: "bilibili",
           group_id: params.group_id,
-        });
+        }, { epoch, signal });
       }
       return {
         url: res.url,
@@ -225,7 +260,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     }
 
     if (method === "list_up_videos") {
-      return bili.listUpVideos(params.up, params);
+      return bili.listUpVideos(params.up, params, signal);
     }
 
     if (method === "start_batch") {
@@ -244,15 +279,17 @@ export function createMcpBridgeClient({ serviceCall, version }) {
           start_date: params.start_date,
           end_date: params.end_date,
           max: Math.min(100, Math.max(1, Number(params.max_videos) || 20)),
-        });
+        }, signal);
         targets = upRes.videos.map((v) => v.url);
         if (!targets.length) throw new Error("该时间范围内未找到 UP 主投稿视频");
       }
+      assertAuthorized(epoch, signal);
 
       pruneOldJobs();
       const job = {
         id: crypto.randomUUID(),
         kind,
+        epoch,
         status: "running",
         total: targets.length,
         done: 0,
@@ -267,13 +304,17 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       jobs.set(job.id, job);
 
       (async () => {
-        const signal = job.controller.signal;
+        const jobSignal = job.controller.signal;
         for (const target of targets) {
-          if (signal.aborted) break;
+          if (jobSignal.aborted || !config.enabled || authEpoch !== job.epoch) {
+            job.controller.abort();
+            break;
+          }
           try {
             let item;
             if (kind === "urls") {
-              const r = await serviceCall({ type: "web", url: target }, { signal });
+              const r = await serviceCall({ type: "web", url: target }, { signal: jobSignal });
+              assertAuthorized(job.epoch, jobSignal);
               if (r.status >= 400) throw new Error(`HTTP ${r.status}`);
               const article = parseArticleHtml(r.responseText, r.finalUrl || target);
               let saved = null;
@@ -281,17 +322,18 @@ export function createMcpBridgeClient({ serviceCall, version }) {
                 saved = await saveToLibrary({
                   url: article.url, title: article.title, content: article.content,
                   kind: "web", type: "web", group_id: params.group_id,
-                });
+                }, { epoch: job.epoch, signal: jobSignal });
               }
               item = { target, url: article.url, title: article.title, site: article.site, content: article.content, saved };
             } else if (kind === "up_subtitles") {
-              const res = await bili.getSubtitle(target, 1, signal);
+              const res = await bili.getSubtitle(target, 1, jobSignal);
+              assertAuthorized(job.epoch, jobSignal);
               let saved = null;
               if (params.save === true) {
                 saved = await saveToLibrary({
                   url: res.url, title: `${res.baseTitle} · ${res.suffix}`, content: res.content,
                   kind: "subtitle", type: "bilibili", group_id: params.group_id,
-                });
+                }, { epoch: job.epoch, signal: jobSignal });
               }
               item = { target, url: res.url, title: `${res.baseTitle} · ${res.suffix}`, stat: res.stat, content: res.content, saved };
             } else {
@@ -299,30 +341,35 @@ export function createMcpBridgeClient({ serviceCall, version }) {
                 maxMain: params.max_main_comments ?? 30,
                 includeReplies: params.include_replies === true,
                 maxRepliesPerComment: params.include_replies === true ? 5 : 0,
-              }, signal);
+              }, jobSignal);
+              assertAuthorized(job.epoch, jobSignal);
               let saved = null;
               if (params.save === true) {
                 saved = await saveToLibrary({
                   url: res.url, title: `${res.baseTitle} · ${res.suffix}`, content: res.content,
                   kind: "comments", type: "bilibili", group_id: params.group_id,
-                });
+                }, { epoch: job.epoch, signal: jobSignal });
               }
               item = { target, url: res.url, title: `${res.baseTitle} · ${res.suffix}`, stat: res.stat, content: res.content, saved };
             }
+            if (jobSignal.aborted || authEpoch !== job.epoch) break;
             job.results.push(item);
             job.succeeded++;
+            job.done++;
           } catch (err) {
-            if (signal.aborted) break;
+            if (jobSignal.aborted || authEpoch !== job.epoch) break;
             job.errors.push({ target, error: String(err?.message || err).slice(0, 200) });
             job.failed++;
-          } finally {
-            if (!signal.aborted) job.done++;
+            job.done++;
           }
-          if (!signal.aborted && job.done < job.total) {
-            await new Promise((r) => setTimeout(r, kind === "urls" ? 200 : 500));
+          if (!jobSignal.aborted && authEpoch === job.epoch && job.done < job.total) {
+            await new Promise((r) => {
+              const t = setTimeout(r, kind === "urls" ? 200 : 500);
+              jobSignal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+            });
           }
         }
-        job.status = signal.aborted ? "cancelled" : "completed";
+        job.status = (jobSignal.aborted || authEpoch !== job.epoch) ? "cancelled" : "completed";
         job.finishedAt = Date.now();
       })();
 
@@ -367,7 +414,8 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       const offset = Math.max(0, Number(params.offset) || 0);
       const limit = Math.min(20, Math.max(1, Number(params.limit) || 5));
       const maxChars = Math.min(12000, Math.max(200, Number(params.max_chars_per_item) || 3000));
-      const page = job.results.slice(offset, offset + limit).map((r) => ({
+      const page = job.results.slice(offset, offset + limit).map((r, i) => ({
+        index: offset + i,
         target: r.target,
         url: r.url,
         title: r.title,
@@ -387,24 +435,91 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       };
     }
 
+    if (method === "read_batch_item") {
+      const job = jobs.get(String(params.job_id || ""));
+      if (!job) throw new Error("未找到批量任务：" + params.job_id);
+      const index = Number(params.index);
+      if (!Number.isInteger(index) || index < 0 || index >= job.results.length) {
+        throw new Error(`批量结果索引越界：${params.index}（当前共 ${job.results.length} 条）`);
+      }
+      const r = job.results[index];
+      return {
+        job_id: job.id,
+        index,
+        target: r.target,
+        url: r.url,
+        title: r.title,
+        stat: r.stat || "",
+        saved: r.saved || null,
+        ...sliceText(r.content || "", params.cursor, params.max_chars || 8000),
+      };
+    }
+
     throw new Error("未知 MCP 工具：" + method);
   }
 
-  async function pushCloudFallbackToSocket(socket) {
-    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+  function waitCloudAck(expectedEnabled, timeoutMs = 1800) {
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      cloudAckWaiters.push((msg) => {
+        if (msg && msg.ok === true && (expectedEnabled === undefined || msg.enabled === expectedEnabled)) {
+          finish(true);
+          return true;
+        }
+        if (msg === null) { finish(false); return true; }
+        return false;
+      });
+    });
+  }
+
+  function resolveCloudAckWaiters(msg) {
+    const remaining = [];
+    for (const fn of cloudAckWaiters) {
+      let consumed = false;
+      try { consumed = fn(msg) === true; } catch { consumed = true; }
+      if (!consumed) remaining.push(fn);
+    }
+    cloudAckWaiters = remaining;
+  }
+
+  async function pushCloudFallbackToSocket(socket, seq = ++fallbackSeq) {
+    if (!socket || socket !== ws || !wsAuthed || socket.readyState !== WebSocket.OPEN) return false;
     if (!config.cloudFallback) {
+      const ackPromise = waitCloudAck(false);
       socket.send(JSON.stringify({ type: "cloud_fallback", enabled: false }));
-      return;
+      const ok = await ackPromise;
+      if (ok && seq === fallbackSeq && !config.cloudFallback && config.pendingClearCloud) {
+        config = { ...config, pendingClearCloud: false };
+        onCloudCleared?.();
+      }
+      return ok;
     }
     try {
       const creds = await serviceCall({ type: "mcp-cloud-creds" }, { settingsPage: true });
+      // 异步读取完成后重新核对版本与当前授权状态，防止迟到结果重新开启已关闭的云端兜底
+      if (seq !== fallbackSeq || socket !== ws || !wsAuthed || socket.readyState !== WebSocket.OPEN || !config.enabled || !config.cloudFallback) {
+        return false;
+      }
       if (creds?.endpoint && creds?.token) {
+        const ackPromise = waitCloudAck(true);
         socket.send(JSON.stringify({ type: "cloud_fallback", enabled: true, endpoint: creds.endpoint, token: creds.token }));
-      } else {
+        return await ackPromise;
+      }
+      const ackPromise = waitCloudAck(false);
+      socket.send(JSON.stringify({ type: "cloud_fallback", enabled: false }));
+      return await ackPromise;
+    } catch {
+      if (seq === fallbackSeq && socket === ws && wsAuthed && socket.readyState === WebSocket.OPEN) {
         socket.send(JSON.stringify({ type: "cloud_fallback", enabled: false }));
       }
-    } catch {
-      socket.send(JSON.stringify({ type: "cloud_fallback", enabled: false }));
+      return false;
     }
   }
 
@@ -413,22 +528,25 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
   }
 
-  function disconnectSocket(sendRevoke = false) {
+  function resolveRevokeWaiters(ok) {
+    const waiters = revokeWaiters;
+    revokeWaiters = [];
+    for (const fn of waiters) { try { fn(ok); } catch {} }
+  }
+
+  function disconnectSocket() {
     clearTimers();
+    wsAuthed = false;
     if (ws) {
       const current = ws;
       ws = null;
-      try {
-        if (sendRevoke && current.readyState === WebSocket.OPEN) {
-          current.send(JSON.stringify({ type: "revoke" }));
-        }
-        current.close(1000, "disabled");
-      } catch {}
+      try { current.close(1000, "closed"); } catch {}
     }
   }
 
   function scheduleReconnect() {
-    if (!config.enabled || !config.pairToken || state === "auth_error") return;
+    const hasPending = Boolean(config.pendingRevoke?.pairToken);
+    if (!hasPending && (!config.enabled || !config.pairToken || state === "auth_error")) return;
     if (reconnectTimer) return;
     const wait = reconnectDelay;
     reconnectDelay = Math.min(15000, reconnectDelay * 2);
@@ -438,10 +556,61 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     }, wait);
   }
 
+  function sendRevokeOnTempSocket(port, pairToken, timeoutMs = 1800) {
+    return new Promise((resolve) => {
+      if (!pairToken) { resolve("offline"); return; }
+      let done = false;
+      const finish = (res) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { sock?.close(1000, "revoke done"); } catch {}
+        resolve(res);
+      };
+      let sock;
+      const timer = setTimeout(() => finish("offline"), timeoutMs);
+      try {
+        sock = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      } catch {
+        finish("offline");
+        return;
+      }
+      sock.addEventListener("open", () => {
+        sock.send(JSON.stringify({ type: "auth", token: pairToken, version, pendingRevoke: true }));
+      });
+      sock.addEventListener("message", (ev) => {
+        try {
+          const msg = JSON.parse(String(ev.data || ""));
+          if (msg.type === "revoked" && msg.ok) finish("confirmed");
+          else if (msg.type === "auth_error") finish("invalid_token");
+        } catch {}
+      });
+      sock.addEventListener("error", () => finish("offline"));
+      sock.addEventListener("close", () => finish("offline"));
+    });
+  }
+
   function connect() {
     clearTimers();
+    const pendingRev = config.pendingRevoke;
+    if (pendingRev?.pairToken) {
+      state = "pending_revoke";
+      lastError = "等待本机 MCP 服务启动以确认清除云端兜底凭据，或运行 --clear-cloud 立即清除。";
+      sendRevokeOnTempSocket(pendingRev.port || config.port || 21891, pendingRev.pairToken).then((res) => {
+        if (res === "confirmed" || res === "invalid_token") {
+          config = { ...config, pendingRevoke: null, cloudFallback: false, enabled: false, pairToken: "" };
+          state = "disabled";
+          lastError = "";
+          onRevokeConfirmed?.();
+        } else if (config.pendingRevoke?.pairToken) {
+          scheduleReconnect();
+        }
+      });
+      return;
+    }
+
     if (!config.enabled || !config.pairToken) {
-      disconnectSocket(false);
+      disconnectSocket();
       state = "disabled";
       lastError = "";
       return;
@@ -461,6 +630,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       return;
     }
     ws = socket;
+    wsAuthed = false;
 
     socket.addEventListener("open", () => {
       if (ws !== socket) return;
@@ -473,6 +643,7 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       try { msg = JSON.parse(String(event.data || "")); } catch { return; }
 
       if (msg.type === "auth_ok") {
+        wsAuthed = true;
         state = "connected";
         lastError = "";
         reconnectDelay = 2000;
@@ -486,9 +657,21 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       }
 
       if (msg.type === "auth_error") {
+        wsAuthed = false;
         state = "auth_error";
         lastError = msg.error || "配对码校验失败";
-        disconnectSocket(false);
+        abortAllActiveTasks();
+        disconnectSocket();
+        return;
+      }
+
+      if (msg.type === "revoked") {
+        resolveRevokeWaiters(Boolean(msg.ok));
+        return;
+      }
+
+      if (msg.type === "cloud_fallback_ack") {
+        resolveCloudAckWaiters(msg);
         return;
       }
 
@@ -497,16 +680,36 @@ export function createMcpBridgeClient({ serviceCall, version }) {
         return;
       }
 
+      if (msg.type === "cancel" && typeof msg.id === "string") {
+        const ctrl = activeCalls.get(msg.id);
+        if (ctrl) {
+          try { ctrl.abort(); } catch {}
+          activeCalls.delete(msg.id);
+        }
+        return;
+      }
+
       if (msg.type === "request" && typeof msg.id === "string") {
-        try {
-          const result = await runTool(msg.method, msg.params || {});
+        if (!config.enabled) {
           if (socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ type: "response", id: msg.id, error: "MCP 授权已关闭" }));
+          }
+          return;
+        }
+        const ctrl = new AbortController();
+        const epoch = authEpoch;
+        activeCalls.set(msg.id, ctrl);
+        try {
+          const result = await runTool(msg.method, msg.params || {}, { signal: ctrl.signal, epoch });
+          if (!ctrl.signal.aborted && socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: "response", id: msg.id, result }));
           }
         } catch (err) {
-          if (socket.readyState === WebSocket.OPEN) {
+          if (!ctrl.signal.aborted && socket.readyState === WebSocket.OPEN) {
             socket.send(JSON.stringify({ type: "response", id: msg.id, error: String(err?.message || err).slice(0, 400) }));
           }
+        } finally {
+          activeCalls.delete(msg.id);
         }
       }
     });
@@ -514,7 +717,10 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     socket.addEventListener("close", () => {
       if (ws !== socket) return;
       ws = null;
+      wsAuthed = false;
       clearTimers();
+      resolveRevokeWaiters(false);
+      resolveCloudAckWaiters(null);
       if (state !== "auth_error" && config.enabled) {
         state = "disconnected";
         if (!lastError) lastError = "等待本机 MCP 服务启动…";
@@ -528,58 +734,112 @@ export function createMcpBridgeClient({ serviceCall, version }) {
     });
   }
 
-  async function loadAndConnect() {
-    const stored = await chrome.storage.local.get(STORAGE_KEY);
-    const saved = stored?.[STORAGE_KEY];
-    if (saved && typeof saved === "object") {
-      config = {
-        enabled: saved.enabled === true,
-        port: Number(saved.port) || 21891,
-        pairToken: String(saved.pairToken || ""),
-        cloudFallback: saved.cloudFallback === true,
-      };
-    }
-    if (config.enabled && config.pairToken) connect();
-    else state = "disabled";
-  }
+  async function applyConfig(next) {
+    const prev = config;
+    const seq = ++fallbackSeq;
+    const normalized = {
+      enabled: next?.enabled === true,
+      port: Number(next?.port) || 21891,
+      pairToken: String(next?.pairToken || ""),
+      cloudFallback: next?.enabled === true && next?.cloudFallback === true,
+      pendingClearCloud: next?.pendingClearCloud === true && !(next?.enabled === true && next?.cloudFallback === true),
+      pendingRevoke: next?.pendingRevoke || null,
+    };
 
-  async function updateConfig(next) {
-    const port = Number(next?.port) || 21891;
-    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-      throw new Error("端口号需在 1024 ~ 65535 之间");
+    const turningOff = prev.enabled && !normalized.enabled;
+    const hadCloud = Boolean(prev.cloudFallback || prev.pendingClearCloud);
+    const disablingFallbackOnly = normalized.enabled && !normalized.cloudFallback && hadCloud;
+    if (turningOff) {
+      abortAllActiveTasks();
     }
-    const pairToken = next?.pairToken !== undefined && next.pairToken !== ""
-      ? String(next.pairToken).trim()
-      : config.pairToken;
-    const enabled = next?.enabled === true;
-    if (enabled && pairToken.length < 16) {
-      throw new Error("请粘贴本机 MCP 配对码（运行 node integrations/mcp/server.mjs --pair 获取）");
+
+    let cloudClearConfirmed = true;
+    if (turningOff && hadCloud) {
+      if (ws && wsAuthed && ws.readyState === WebSocket.OPEN) {
+        cloudClearConfirmed = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), 1800);
+          revokeWaiters.push((ok) => { clearTimeout(timer); resolve(ok); });
+          ws.send(JSON.stringify({ type: "revoke" }));
+        });
+      } else {
+        const res = await sendRevokeOnTempSocket(prev.port || 21891, prev.pairToken);
+        cloudClearConfirmed = res === "confirmed" || res === "invalid_token";
+      }
+      if (!cloudClearConfirmed && !normalized.pendingRevoke) {
+        normalized.pendingRevoke = { port: prev.port || 21891, pairToken: prev.pairToken, at: Date.now() };
+      }
+      normalized.pendingClearCloud = false;
+    } else if (disablingFallbackOnly) {
+      if (ws && wsAuthed && ws.readyState === WebSocket.OPEN) {
+        const ackPromise = waitCloudAck(false);
+        ws.send(JSON.stringify({ type: "cloud_fallback", enabled: false }));
+        cloudClearConfirmed = await ackPromise;
+      } else {
+        cloudClearConfirmed = false;
+      }
+      normalized.pendingClearCloud = !cloudClearConfirmed;
     }
-    const cloudFallback = enabled && next?.cloudFallback === true;
-    const changedConn = enabled !== config.enabled || port !== config.port || pairToken !== config.pairToken;
-    config = { enabled, port, pairToken, cloudFallback };
-    await chrome.storage.local.set({ [STORAGE_KEY]: config });
+
+    config = normalized;
     reconnectDelay = 2000;
-    if (!enabled) {
-      disconnectSocket(true);
+    const changedConn = config.enabled !== prev.enabled || config.port !== prev.port || config.pairToken !== prev.pairToken;
+    if (config.pendingRevoke?.pairToken) {
+      disconnectSocket();
+      connect();
+    } else if (!config.enabled) {
+      disconnectSocket();
       state = "disabled";
       lastError = "";
     } else if (changedConn || !ws || ws.readyState !== WebSocket.OPEN) {
-      disconnectSocket(false);
+      disconnectSocket();
       connect();
-    } else {
-      await pushCloudFallbackToSocket(ws);
+    } else if (config.cloudFallback) {
+      await pushCloudFallbackToSocket(ws, seq);
     }
-    return getStatus();
+    return {
+      confirmed: cloudClearConfirmed,
+      pendingClearCloud: config.pendingClearCloud,
+      pendingRevoke: config.pendingRevoke,
+      status: getStatus(),
+    };
   }
 
-  async function revoke() {
-    config = { enabled: false, port: config.port || 21891, pairToken: "", cloudFallback: false };
-    await chrome.storage.local.set({ [STORAGE_KEY]: config });
-    disconnectSocket(true);
+  async function revoke(prevConfig) {
+    const prev = prevConfig || config;
+    fallbackSeq++;
+    abortAllActiveTasks();
+    let confirmed = true;
+    const hasResidualCloud = Boolean(prev.cloudFallback || prev.pendingClearCloud || prev.pendingRevoke?.pairToken);
+    const needsBridgeClear = Boolean(hasResidualCloud || (ws && wsAuthed));
+    if (needsBridgeClear) {
+      if (ws && wsAuthed && ws.readyState === WebSocket.OPEN) {
+        confirmed = await new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), 1800);
+          revokeWaiters.push((ok) => { clearTimeout(timer); resolve(ok); });
+          ws.send(JSON.stringify({ type: "revoke" }));
+        });
+      } else {
+        const targetPort = prev.pendingRevoke?.port || prev.port || 21891;
+        const targetToken = prev.pendingRevoke?.pairToken || prev.pairToken;
+        const res = await sendRevokeOnTempSocket(targetPort, targetToken);
+        confirmed = res === "confirmed" || res === "invalid_token";
+      }
+    }
+    disconnectSocket();
+
+    if (!confirmed && hasResidualCloud) {
+      const pending = prev.pendingRevoke || { port: prev.port || 21891, pairToken: prev.pairToken, at: Date.now() };
+      config = { enabled: false, port: prev.port || 21891, pairToken: "", cloudFallback: false, pendingClearCloud: false, pendingRevoke: pending };
+      state = "pending_revoke";
+      lastError = "扩展已停用并终止任务，但本机 MCP 服务未运行，尚未确认清除本机云端兜底凭据。请重启服务自动清除，或在终端运行 node integrations/mcp/server.mjs --clear-cloud。";
+      scheduleReconnect();
+      return { confirmed: false, pendingRevoke: pending, status: getStatus() };
+    }
+
+    config = { enabled: false, port: prev.port || 21891, pairToken: "", cloudFallback: false, pendingClearCloud: false, pendingRevoke: null };
     state = "disabled";
     lastError = "";
-    return getStatus();
+    return { confirmed: true, pendingRevoke: null, status: getStatus() };
   }
 
   function getStatus() {
@@ -588,10 +848,12 @@ export function createMcpBridgeClient({ serviceCall, version }) {
       port: config.port,
       hasPairToken: Boolean(config.pairToken),
       cloudFallback: config.cloudFallback,
+      pendingClearCloud: Boolean(config.pendingClearCloud),
+      pendingRevoke: Boolean(config.pendingRevoke?.pairToken),
       state,
       error: lastError,
     };
   }
 
-  return { loadAndConnect, updateConfig, revoke, getStatus, runTool };
+  return { applyConfig, revoke, getStatus, runTool, abortAllActiveTasks };
 }

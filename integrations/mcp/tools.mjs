@@ -188,7 +188,7 @@ export const MCP_TOOLS = [
   },
   {
     name: "read_batch_results",
-    description: "分页读取批量任务的已完成结果，控制每条返回字符数，避免一次撑爆对话上下文。",
+    description: "分页读取批量任务的已完成结果预览。若某条结果 truncated=true，可用该条目的 index 调用 read_batch_item 分段读取剩余完整正文。",
     inputSchema: {
       type: "object",
       required: ["job_id"],
@@ -196,7 +196,22 @@ export const MCP_TOOLS = [
         job_id: { type: "string", description: "任务 ID" },
         offset: { type: "integer", minimum: 0, description: "结果偏移量，默认 0" },
         limit: { type: "integer", minimum: 1, maximum: 20, description: "本次返回条数，默认 5，上限 20" },
-        max_chars_per_item: { type: "integer", minimum: 200, maximum: 12000, description: "每条最多返回正文字符数，默认 3000" },
+        max_chars_per_item: { type: "integer", minimum: 200, maximum: 12000, description: "每条最多返回预览字符数，默认 3000" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "read_batch_item",
+    description: "按批量任务 ID、条目索引 index 和字符游标 cursor 分段读取单条批量结果的完整正文（即使 save=false 也能无遗漏读完全文）。",
+    inputSchema: {
+      type: "object",
+      required: ["job_id", "index"],
+      properties: {
+        job_id: { type: "string", description: "任务 ID" },
+        index: { type: "integer", minimum: 0, description: "结果数组中的 0 基索引（从 read_batch_results 的 index 字段获得）" },
+        cursor: { type: "integer", minimum: 0, description: "字符起始偏移量，默认 0" },
+        max_chars: { type: "integer", minimum: 500, maximum: 20000, description: "本次最多返回字符数，默认 8000" },
       },
       additionalProperties: false,
     },
