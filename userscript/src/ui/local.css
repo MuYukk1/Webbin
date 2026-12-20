@@ -553,6 +553,12 @@
     min-height: 44px;
     padding: 8px 15px;
   }
+  [data-wi-ui].wi-float-btn::before {
+    content: "";
+    position: absolute;
+    inset: -10px;
+    border-radius: 50%;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

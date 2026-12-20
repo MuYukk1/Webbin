@@ -182,7 +182,7 @@ console.log("未连接与异常");
   await settle();
   check("未连接时隐藏同步操作按钮",
     ["立即同步", "断开连接", "暂停同步", "继续同步", "重试失败项"].every((label) => !byButton(h.root, label)));
-  check("未连接时可配置与核算", !byButton(h.root, "配置 Cloudflare").disabled && !byButton(h.root, "重新核算").disabled);
+  check("未连接时可配置与核算", !byButton(h.root, "连接 Cloudflare").disabled && !byButton(h.root, "重新核算").disabled);
   const bad = harness({ info: {}, rejectInfo: true });
   await settle();
   check("getInfo 失败渲染 role=alert", hasText(bad.root, "读取存储信息失败") && findAll(bad.root, (e) => e.getAttribute("role") === "alert").length > 0);

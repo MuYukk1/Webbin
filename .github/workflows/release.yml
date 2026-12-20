@@ -22,7 +22,8 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
-      should_release: ${{ steps.version.outputs.should_release }}
+      should_release_gh: ${{ steps.version.outputs.should_release_gh }}
+      should_publish_npm: ${{ steps.version.outputs.should_publish_npm }}
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -31,7 +32,7 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: 检查版本号与已发布 Release
+      - name: 检查版本号、GitHub Release 与 npm 状态
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,16 +49,24 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${TAG} 已存在，跳过发布。"
-            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            echo "GitHub Release ${TAG} 已存在，跳过创建。"
+            echo "should_release_gh=false" >> "$GITHUB_OUTPUT"
           else
-            echo "准备发布新版本 ${TAG}。"
-            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "准备创建 GitHub Release ${TAG}。"
+            echo "should_release_gh=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          if npm view "webbin-mcp@${VERSION}" version >/dev/null 2>&1; then
+            echo "npm webbin-mcp@${VERSION} 已存在，跳过发布。"
+            echo "should_publish_npm=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "准备发布 npm webbin-mcp@${VERSION}。"
+            echo "should_publish_npm=true" >> "$GITHUB_OUTPUT"
           fi
 
   release:
     needs: check
-    if: github.repository == 'MuYukk1/Webbin' && needs.check.outputs.should_release == 'true'
+    if: github.repository == 'MuYukk1/Webbin' && (needs.check.outputs.should_release_gh == 'true' || needs.check.outputs.should_publish_npm == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -75,10 +84,11 @@ jobs:
         with:
           node-version-file: .node-version
 
-      - name: 校验油猴脚本并运行全部测试
+      - name: 校验油猴脚本并运行全部主仓与 MCP 测试
         run: |
           npm ci --no-audit --no-fund
           npm run build
+          node --test integrations/mcp/test/mcp-bridge.test.mjs
 
       - name: 测试并打包浏览器扩展
         working-directory: extension
@@ -88,6 +98,7 @@ jobs:
           npm run build
 
       - name: 创建 GitHub Release 并上传产物
+        if: needs.check.outputs.should_release_gh == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
@@ -104,7 +115,7 @@ jobs:
             echo "### 下载说明"
             echo "- **浏览器扩展（Chrome / Edge）**：下载 \`webbin-browser-extension-${TAG}.zip\`，解压后在扩展管理页开启「开发者模式」并「加载已解压的扩展程序」。详见 [扩展说明](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/extension/README.md)。"
             echo "- **油猴脚本（Tampermonkey）**：下载 \`webbin.user.js\` 导入，或直接从已部署的 Cloudflare Worker 地址 \`/userscript.user.js\` 安装/更新。"
-            echo "- **桌面 MCP 桥接（npm）**：直接运行 \`npx -y webbin-mcp --pair\`，并在 AI 客户端配置 \`npx -y webbin-mcp\` 即可接入。"
+            echo "- **桌面 MCP 桥接（npm）**：直接运行 \`npx -y webbin-mcp --pair\` 获取 5 分钟一次性配对码，并在 AI 客户端配置 \`npx -y webbin-mcp\` 即可接入。"
             echo ""
             if [ -n "${PREV_TAG}" ]; then
               echo "### 更新记录（${PREV_TAG} → ${TAG}）"
@@ -124,14 +135,11 @@ jobs:
             --notes-file "${NOTES_FILE}"
 
       - name: 同步发布 webbin-mcp 到 npm（Trusted Publishing）
+        if: needs.check.outputs.should_publish_npm == 'true'
         working-directory: integrations/mcp
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          if npm view "webbin-mcp@${VERSION}" version >/dev/null 2>&1; then
-            echo "webbin-mcp@${VERSION} 已存在于 npm，跳过发布。"
-            exit 0
-          fi
           node --input-type=module -e '
             import { readFileSync, writeFileSync } from "node:fs";
             const pkg = JSON.parse(readFileSync("package.json", "utf8"));

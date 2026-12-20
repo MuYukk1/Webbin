@@ -1,9 +1,12 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { safeEqual } from "./ws.mjs";
 
 export const DEFAULT_PORT = 21891;
+export const DEFAULT_PAIR_TTL_MS = 5 * 60 * 1000; // 5 分钟
+export const DEFAULT_PAIR_MAX_ATTEMPTS = 5;
 
 export function getConfigDir(overrideDir) {
   return overrideDir || process.env.WEBBIN_MCP_HOME || join(homedir(), ".webbin");
@@ -11,6 +14,10 @@ export function getConfigDir(overrideDir) {
 
 export function getConfigPath(overrideDir) {
   return join(getConfigDir(overrideDir), "mcp-bridge.json");
+}
+
+function hashCode(code) {
+  return createHash("sha256").update(String(code)).digest("hex");
 }
 
 function writeAtomic(filePath, data) {
@@ -41,7 +48,8 @@ export function ensureConfig(overrideDir) {
   const port = Number.isInteger(envPort) && envPort >= 1024 && envPort <= 65535
     ? envPort
     : (Number.isInteger(existing?.port) && existing.port >= 1024 && existing.port <= 65535 ? existing.port : DEFAULT_PORT);
-  if (existing && typeof existing.pairToken === "string" && existing.pairToken.length >= 32) {
+
+  if (existing && existing.version === 2) {
     if (existing.port !== port) {
       const updated = { ...existing, port };
       writeAtomic(path, updated);
@@ -49,10 +57,13 @@ export function ensureConfig(overrideDir) {
     }
     return existing;
   }
+
+  // v0.12.0 破坏性精简：迁移为一次性配对码 + 内部长期 deviceToken（旧版静态 pairToken 作废，需重新配对一次）
   const created = {
-    version: 1,
+    version: 2,
     port,
-    pairToken: randomBytes(24).toString("hex"),
+    deviceToken: null,
+    pendingPair: null,
     cloudFallback: null,
     createdAt: Date.now(),
   };
@@ -60,12 +71,77 @@ export function ensureConfig(overrideDir) {
   return created;
 }
 
-export function rotatePairToken(overrideDir) {
+export function formatPairCode(code) {
+  const digits = String(code || "").replace(/\D+/g, "");
+  return digits.length === 8 ? `${digits.slice(0, 4)} ${digits.slice(4)}` : digits;
+}
+
+export function createOneTimePairCode(overrideDir, { ttlMs = DEFAULT_PAIR_TTL_MS, maxAttempts = DEFAULT_PAIR_MAX_ATTEMPTS } = {}) {
+  const cfg = ensureConfig(overrideDir);
+  const code = String(randomInt(0, 100_000_000)).padStart(8, "0");
+  const expiresAt = Date.now() + ttlMs;
+  const next = {
+    ...cfg,
+    pendingPair: {
+      codeHash: hashCode(code),
+      expiresAt,
+      attemptsLeft: maxAttempts,
+      createdAt: Date.now(),
+    },
+  };
+  writeAtomic(getConfigPath(overrideDir), next);
+  return { code, formatted: formatPairCode(code), expiresAt, ttlMs, port: next.port, config: next };
+}
+
+export function consumeOneTimePairCode(rawCode, overrideDir) {
+  const cfg = ensureConfig(overrideDir);
+  const pending = cfg.pendingPair;
+  if (!pending || typeof pending.codeHash !== "string") {
+    return { ok: false, error: "当前没有待生效的一次性配对码，请运行 npx -y webbin-mcp --pair 生成。" };
+  }
+  if (Date.now() > Number(pending.expiresAt || 0)) {
+    writeAtomic(getConfigPath(overrideDir), { ...cfg, pendingPair: null });
+    return { ok: false, error: "配对码已过期（有效期 5 分钟），请重新生成。" };
+  }
+  const attemptsLeft = Number(pending.attemptsLeft ?? 0);
+  if (attemptsLeft <= 0) {
+    writeAtomic(getConfigPath(overrideDir), { ...cfg, pendingPair: null });
+    return { ok: false, error: "尝试次数过多，配对码已作废，请重新生成。" };
+  }
+
+  const digits = String(rawCode || "").replace(/[\s-]+/g, "");
+  if (!/^\d{8}$/.test(digits) || !safeEqual(hashCode(digits), pending.codeHash)) {
+    const remain = Math.max(0, attemptsLeft - 1);
+    const nextPending = remain > 0 ? { ...pending, attemptsLeft: remain } : null;
+    writeAtomic(getConfigPath(overrideDir), { ...cfg, pendingPair: nextPending });
+    return {
+      ok: false,
+      error: remain > 0
+        ? `配对码不正确，请核对后重试（还可尝试 ${remain} 次）。`
+        : "配对码错误次数过多，已作废，请重新生成。",
+    };
+  }
+
+  const deviceToken = randomBytes(32).toString("hex");
+  const next = {
+    ...cfg,
+    deviceToken,
+    pendingPair: null,
+    cloudFallback: null,
+    pairedAt: Date.now(),
+  };
+  writeAtomic(getConfigPath(overrideDir), next);
+  return { ok: true, deviceToken, config: next };
+}
+
+export function revokeAllAuth(overrideDir) {
   const cfg = ensureConfig(overrideDir);
   const next = {
     ...cfg,
-    pairToken: randomBytes(24).toString("hex"),
-    rotatedAt: Date.now(),
+    deviceToken: null,
+    pendingPair: null,
+    cloudFallback: null,
+    revokedAt: Date.now(),
   };
   writeAtomic(getConfigPath(overrideDir), next);
   return next;

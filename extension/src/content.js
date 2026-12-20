@@ -44,22 +44,16 @@ export async function mountLocalUi(run) {
       root, api: localApi,
       resume: () => localRequest({ type: "resume" }).catch(() => {}),
       info: () => localRequest({ type: "info" }),
-      action(name, payload) {
-        if (name === "configure" && (!payload?.endpoint || !payload?.token)) return this.openSettings("cloud");
-        return localRequest({ type: "library", name, payload });
-      },
+      action: (name, payload) => localRequest({ type: "library", name, payload }),
       mcp: {
         status: () => mcpCall({ type: "webbin-local/mcp-status" }),
+        pair: (payload) => mcpCall({ type: "webbin-local/mcp-pair", payload }),
         save: (config) => mcpCall({ type: "webbin-local/mcp-save", config }),
         revoke: () => mcpCall({ type: "webbin-local/mcp-revoke" }),
       },
       backupPlan: () => localRequest({ type: "backup-plan" }),
       backup: (volume) => localRequest({ type: "backup", volume }),
       restore: (backup) => localRequest({ type: "restore", backup }),
-      async openSettings(section) {
-        const reply = await chrome.runtime.sendMessage({ type: "webbin-local/settings", section });
-        if (!reply?.ok) throw new Error(reply?.error || "无法打开扩展设置。");
-      },
     },
     GM_info: { script: { version: chrome.runtime.getManifest().version } },
     GM_getValue: (key, fallback) => Object.hasOwn(prefs, prefix + key) ? prefs[prefix + key] : fallback,

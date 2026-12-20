@@ -33,14 +33,14 @@ console.log("悬浮球位置记忆/复位");
   // 核心回归:1920x1200 下拖到右下角,之后换 1000x700 视口加载
   const r = load({ innerWidth: 1000, innerHeight: 700, store: { btnX: 1600, btnY: 1000 } });
   check("越界坐标被钳制进视口(按钮不再消失)", visible(r.btn, 1000, 700), JSON.stringify(r.btn?._props));
-  check("钳到右下边界 954/654", r.btn?.offsetLeft === 954 && r.btn?.offsetTop === 654,
+  check("钳到右下边界 960/660", r.btn?.offsetLeft === 960 && r.btn?.offsetTop === 660,
     `${r.btn?.offsetLeft},${r.btn?.offsetTop}`);
   check("钳制不回写存储(窗口变大仍能回原位)", r.store.btnX === 1600 && r.store.btnY === 1000, JSON.stringify(r.store));
 }
 {
   const r = load({ innerWidth: 1000, innerHeight: 700, store: { btnX: 100, btnY: 5000 } });
   check("两轴独立钳制:未越界的 X 保持不变", r.btn?.offsetLeft === 100, String(r.btn?.offsetLeft));
-  check("越界的 Y 钳到 654", r.btn?.offsetTop === 654, String(r.btn?.offsetTop));
+  check("越界的 Y 钳到 660", r.btn?.offsetTop === 660, String(r.btn?.offsetTop));
 }
 {
   const r = load({ innerWidth: 1920, innerHeight: 1080, store: { btnX: 1800, btnY: 1000 } });
@@ -61,9 +61,9 @@ console.log("悬浮球位置记忆/复位");
   const b = r.btn;
   b.dispatch("pointerdown", { clientX: 900, clientY: 600, pointerId: 1 });
   b.dispatch("pointermove", { clientX: 99999, clientY: 99999, pointerId: 1 });
-  check("拖动仍被钳制在视口内", b.offsetLeft === 954 && b.offsetTop === 654, `${b.offsetLeft},${b.offsetTop}`);
+  check("拖动仍被钳制在视口内", b.offsetLeft === 960 && b.offsetTop === 660, `${b.offsetLeft},${b.offsetTop}`);
   b.dispatch("pointerup", { pointerId: 1 });
-  check("落盘坐标在界内", r.store.btnX === 954 && r.store.btnY === 654, JSON.stringify(r.store));
+  check("落盘坐标在界内", r.store.btnX === 960 && r.store.btnY === 660, JSON.stringify(r.store));
 }
 {
   const box = { init: { btnX: 1600, btnY: 1000 } };
@@ -76,7 +76,7 @@ console.log("悬浮球位置记忆/复位");
     r.btn?._props.right === "16px" && r.btn?._props.bottom === "96px" && r.btn?._props.left === undefined,
     JSON.stringify(r.btn?._props));
   const again = load({ innerWidth: 1000, innerHeight: 700, sameBox: box });
-  check("重置后重新加载走默认分支", again.btn?._props.right === "16px" && again.btn?.offsetLeft === 938,
+  check("重置后重新加载走默认分支", again.btn?._props.right === "16px" && again.btn?.offsetLeft === 944,
     `right=${again.btn?._props.right} left=${again.btn?.offsetLeft}`);
 }
 {
@@ -97,7 +97,7 @@ console.log("悬浮球位置记忆/复位");
 {
   // 坏存储管理器:写入的值被序列化成字符串
   const r = load({ innerWidth: 1000, innerHeight: 700, store: { btnX: 1600, btnY: 1000 }, faithfulStore: true });
-  check("字符串坐标未被当成长度拼接", r.btn?.offsetLeft === 954, String(r.btn?.offsetLeft));
+  check("字符串坐标未被当成长度拼接", r.btn?.offsetLeft === 960, String(r.btn?.offsetLeft));
 }
 {
   const r = load({ innerWidth: 1280, innerHeight: 800 });
@@ -109,16 +109,19 @@ console.log("悬浮球位置记忆/复位");
   check("未拖动不写坐标(点击路径未被破坏)", !("btnX" in r.raw) && !("btnY" in r.raw), JSON.stringify(r.store));
 }
 {
+  const rXSmall = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "xsmall", btnX: 1500, btnY: 1500 } });
+  check("悬浮图标极小尺寸生效(28px)且钳制边界同步调整", rXSmall.btn?.offsetWidth === 28 && rXSmall.btn?.offsetLeft === 972 && rXSmall.btn?.offsetTop === 672,
+    `w=${rXSmall.btn?.offsetWidth} x=${rXSmall.btn?.offsetLeft} y=${rXSmall.btn?.offsetTop}`);
   const rSmall = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "small", btnX: 1500, btnY: 1500 } });
-  check("悬浮图标小尺寸生效(36px)且钳制边界同步调整", rSmall.btn?.offsetWidth === 36 && rSmall.btn?.offsetLeft === 964 && rSmall.btn?.offsetTop === 664,
+  check("悬浮图标小尺寸生效(34px)且钳制边界同步调整", rSmall.btn?.offsetWidth === 34 && rSmall.btn?.offsetLeft === 966 && rSmall.btn?.offsetTop === 666,
     `w=${rSmall.btn?.offsetWidth} x=${rSmall.btn?.offsetLeft} y=${rSmall.btn?.offsetTop}`);
   const rLarge = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "large", btnX: 1500, btnY: 1500 } });
-  check("悬浮图标大尺寸生效(56px)且钳制边界同步调整", rLarge.btn?.offsetWidth === 56 && rLarge.btn?.offsetLeft === 944 && rLarge.btn?.offsetTop === 644,
+  check("悬浮图标大尺寸生效(46px)且钳制边界同步调整", rLarge.btn?.offsetWidth === 46 && rLarge.btn?.offsetLeft === 954 && rLarge.btn?.offsetTop === 654,
     `w=${rLarge.btn?.offsetWidth} x=${rLarge.btn?.offsetLeft} y=${rLarge.btn?.offsetTop}`);
   const rXLarge = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "xlarge" } });
-  check("悬浮图标超大尺寸生效(66px)", rXLarge.btn?.offsetWidth === 66, `w=${rXLarge.btn?.offsetWidth}`);
+  check("悬浮图标超大尺寸生效(52px)", rXLarge.btn?.offsetWidth === 52, `w=${rXLarge.btn?.offsetWidth}`);
   const rBad = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "invalid" } });
-  check("非法图标尺寸值回退默认(46px)", rBad.btn?.offsetWidth === 46, `w=${rBad.btn?.offsetWidth}`);
+  check("非法图标尺寸值回退默认(40px)", rBad.btn?.offsetWidth === 40, `w=${rBad.btn?.offsetWidth}`);
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

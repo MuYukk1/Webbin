@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.11.3
+// @version      0.12.0
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -1436,8 +1436,8 @@
 
   const IS_MOBILE = matchMedia("(pointer: coarse)").matches || innerWidth < 700;
   const BTN_SIZE_MAP = IS_MOBILE
-    ? { small: 32, medium: 38, large: 46, xlarge: 54 }
-    : { small: 36, medium: 46, large: 56, xlarge: 66 };
+    ? { xsmall: 26, small: 32, medium: 38, large: 44, xlarge: 50 }
+    : { xsmall: 28, small: 34, medium: 40, large: 46, xlarge: 52 };
   const getBtnSizeKey = () => {
     const k = GM_getValue("btn_size", "medium");
     return Object.prototype.hasOwnProperty.call(BTN_SIZE_MAP, k) ? k : "medium";
@@ -1518,6 +1518,7 @@
     playAnim(btn, "pop");
     btn.title = localMode ? "Webbin 本地收集箱" : "Webbin 收集箱";
     btn.setAttribute("data-wi-ui", "1");
+    btn.className = "wi-float-btn";
     if (localMode) {
       btn.setAttribute("role", "button");
       btn.setAttribute("aria-label", "打开 Webbin 本地收集箱");
@@ -1762,6 +1763,7 @@
       "backdrop-filter": REDUCE_TRANSPARENCY ? "" : "blur(3px)",
       display: "flex",
       "align-items": "center", "justify-content": "center",
+      "overscroll-behavior": "contain",
     });
     playAnim(overlay, "fade");
     let suppressOverlayClose = false;
@@ -1769,6 +1771,34 @@
       if (suppressOverlayClose) { suppressOverlayClose = false; return; }
       if (e.target === overlay) closePanel();
     });
+    // 阻断面板内滚轮穿透到宿主网页（放行 Ctrl/Cmd + 滚轮浏览器缩放）
+    overlay.addEventListener("wheel", (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      e.stopPropagation();
+      const dy = e.deltaY || 0;
+      const dx = e.deltaX || 0;
+      if (!dy && !dx) return;
+      let node = e.target;
+      while (node && node !== overlay) {
+        if (node.nodeType === 1) {
+          const cs = typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+          const oy = cs ? cs.overflowY : (node.style?.getPropertyValue?.("overflow-y") || node.style?.getPropertyValue?.("overflow") || "");
+          const ox = cs ? cs.overflowX : (node.style?.getPropertyValue?.("overflow-x") || node.style?.getPropertyValue?.("overflow") || "");
+          if (dy && /(auto|scroll)/.test(oy) && node.scrollHeight > node.clientHeight + 1) {
+            const atTop = node.scrollTop <= 0;
+            const atBottom = node.scrollTop + node.clientHeight >= node.scrollHeight - 1;
+            if ((dy < 0 && !atTop) || (dy > 0 && !atBottom)) return;
+          }
+          if (!dy && dx && /(auto|scroll)/.test(ox) && node.scrollWidth > node.clientWidth + 1) {
+            const atLeft = node.scrollLeft <= 0;
+            const atRight = node.scrollLeft + node.clientWidth >= node.scrollWidth - 1;
+            if ((dx < 0 && !atLeft) || (dx > 0 && !atRight)) return;
+          }
+        }
+        node = node.parentElement;
+      }
+      e.preventDefault();
+    }, { passive: false });
 
     const brand = h("div", {
       display: "flex", "align-items": "center", gap: "8px", "min-width": "0", height: "34px",
@@ -1792,7 +1822,7 @@
       cursor: "grab", "user-select": "none", "touch-action": "none",
     }, brand, tabs);
     header.title = "拖动顶栏可自由调整面板位置";
-    const body = h("div", { flex: "1", overflow: "auto", padding: "14px" });
+    const body = h("div", { flex: "1", overflow: "auto", padding: "14px", "overscroll-behavior": "contain" });
     const footer = h("div", {
       display: "flex", "justify-content": "space-between", "align-items": "center",
       padding: "7px 15px", "border-top": `1px solid ${C.border}`,
@@ -1806,6 +1836,7 @@
       "font-size": "13px", "line-height": "1.55",
       "font-family": "system-ui,-apple-system,'Segoe UI',Roboto,sans-serif",
       "box-shadow": C.panelShadow,
+      "overscroll-behavior": "contain",
       transition: "opacity .18s ease, transform .18s ease",
     }, header, body, footer);
     playAnim(panel, "pop");
@@ -3803,7 +3834,7 @@
   function buildMcpSection() {
     const mcp = localMode?.mcp;
     if (!mcp) return null;
-    const meta = h("span", {}, "未开启");
+    const meta = h("span", {}, "未配对");
     meta.className = "wi-sp-meta";
     const summaryEl = h("summary", {}, h("span", {}, "桌面 MCP 桥接"), meta);
     const bodyEl = h("div");
@@ -3827,63 +3858,74 @@
     portInput.className = "wi-sp-input";
     portInput.setAttribute("aria-label", "本机端口");
 
-    const tokenInput = document.createElement("input");
-    tokenInput.type = "password";
-    tokenInput.className = "wi-sp-input wi-sp-pwd";
-    tokenInput.setAttribute("autocomplete", "new-password");
-    tokenInput.placeholder = "运行 --pair 获取";
-    tokenInput.setAttribute("aria-label", "本机配对码");
-
-    const eyeBtn = h("button", {}, "显示");
-    eyeBtn.type = "button";
-    eyeBtn.className = "wi-sp-eye";
-    eyeBtn.addEventListener("click", () => {
-      const show = tokenInput.type === "password";
-      tokenInput.type = show ? "text" : "password";
-      eyeBtn.textContent = show ? "隐藏" : "显示";
-    });
+    const codeInput = document.createElement("input");
+    codeInput.type = "text";
+    codeInput.inputMode = "numeric";
+    codeInput.className = "wi-sp-input";
+    codeInput.setAttribute("autocomplete", "one-time-code");
+    codeInput.placeholder = "如 4827 1936（5 分钟有效）";
+    codeInput.setAttribute("aria-label", "一次性配对码");
 
     const statusLine = h("p", { "margin-top": "8px" });
     statusLine.className = "wi-sp-status";
     statusLine.setAttribute("role", "status");
 
-    function paintStatus(s) {
+    function updateMeta(s) {
       if (!s) return;
-      lastStatus = s;
+      if (s.state === "pending_revoke" || s.pendingRevoke) {
+        meta.textContent = "待清云端";
+        return;
+      }
+      if (!s.paired) {
+        meta.textContent = s.state === "auth_error" ? "授权失效" : "未配对";
+        return;
+      }
       const pillMap = {
-        disabled: "未开启",
+        disabled: "已暂停",
         connecting: "连接中…",
         connected: "已连接",
-        auth_error: "配对无效",
-        pending_revoke: "待清除",
-        disconnected: s.pendingClearCloud ? "待清云端" : "等待启动",
+        auth_error: "授权失效",
+        disconnected: "待唤醒",
       };
-      meta.textContent = pillMap[s.state] || "未开启";
+      meta.textContent = pillMap[s.state] || "已配对";
+    }
+
+    function paintStatusText(s) {
+      if (!s) return;
+      const textMap = {
+        disabled: s.paired ? "已配对（当前已暂停连接）" : "尚未配对。配对后由 AI 客户端按需唤醒，不留常驻后台。",
+        connecting: "正在连接本机 MCP…",
+        connected: `已连接 127.0.0.1:${s.port}（长期设备授权已生效）`,
+        auth_error: s.error || "设备授权已失效，请重新生成一次性配对码配对。",
+        pending_revoke: s.error || "扩展端已停用，但本机 MCP 未运行，尚未确认清除云端兜底凭据。下次启动 MCP 会自动清除，或运行 npx -y webbin-mcp --revoke 立即清除。",
+        disconnected: s.error || "已配对，等待 AI 客户端启动 Webbin MCP…",
+      };
+      const isErr = s.state === "auth_error" || s.state === "pending_revoke";
+      statusLine.textContent = textMap[s.state] || "未配对";
+      statusLine.className = "wi-sp-status" + (isErr ? " wi-sp-error" : "");
+      statusLine.setAttribute("role", isErr ? "alert" : "status");
+    }
+
+    function applyStatus(s, { rebuild = true } = {}) {
+      if (!s) return;
+      const prevPaired = lastStatus?.paired;
+      lastStatus = s;
+      updateMeta(s);
       if (!mounted) return;
+      if (rebuild && prevPaired !== s.paired) {
+        renderBody();
+        return;
+      }
       enabledCb.checked = s.enabled === true;
       portInput.value = String(s.port || 21891);
       fallbackCb.checked = s.cloudFallback === true;
-      tokenInput.placeholder = s.hasPairToken ? "已保存配对码（更换时重新粘贴）" : "运行 --pair 获取";
-      const textMap = {
-        disabled: "未开启",
-        connecting: "正在连接本机 MCP 服务…",
-        connected: `已连接 127.0.0.1:${s.port}`,
-        auth_error: s.error || "配对码无效",
-        pending_revoke: s.error || "扩展已停用，但本机 MCP 未运行，尚未确认清除云端凭据。可运行 npx -y webbin-mcp --clear-cloud 立即清除。",
-        disconnected: s.pendingClearCloud
-          ? "已关闭云端兜底（等待本机 MCP 上线后自动清除，不影响本地配对）。"
-          : (s.error || "等待本机 MCP 服务启动…"),
-      };
-      const isErr = s.state === "auth_error" || s.state === "pending_revoke";
-      statusLine.textContent = textMap[s.state] || "未开启";
-      statusLine.className = "wi-sp-status" + (isErr ? " wi-sp-error" : "");
-      statusLine.setAttribute("role", isErr ? "alert" : "status");
+      paintStatusText(s);
     }
 
     async function refreshStatus() {
       try {
         const reply = await mcp.status();
-        paintStatus(reply?.status);
+        applyStatus(reply?.status);
       } catch (err) {
         if (mounted) {
           statusLine.textContent = String(err?.message || err);
@@ -3893,44 +3935,89 @@
       }
     }
 
-    const saveBtn = mkBtn("保存并连接", undefined, true, async () => {
+    let saveSeq = 0;
+    let saveQueue = Promise.resolve();
+    const savePreferences = (hintText) => {
+      const seq = ++saveSeq;
+      const payload = {
+        enabled: enabledCb.checked,
+        port: Number(portInput.value) || 21891,
+        cloudFallback: fallbackCb.checked,
+      };
+      saveQueue = saveQueue.then(async () => {
+        try {
+          const reply = await mcp.save(payload);
+          if (seq === saveSeq) {
+            applyStatus(reply?.status);
+            if (hintText) toast(hintText);
+            if (reply?.status?.paired) setTimeout(() => { if (seq === saveSeq) refreshStatus(); }, 600);
+          }
+        } catch (err) {
+          if (seq === saveSeq) {
+            statusLine.textContent = String(err?.message || err);
+            statusLine.className = "wi-sp-status wi-sp-error";
+            statusLine.setAttribute("role", "alert");
+          }
+        }
+      });
+      return saveQueue;
+    };
+
+    enabledCb.addEventListener("change", () => {
+      const paired = Boolean(lastStatus?.paired);
+      savePreferences(enabledCb.checked
+        ? (paired ? "已开启桌面 MCP 桥接 ✓" : "已保存偏好（配对后自动连接）")
+        : "已暂停桌面 MCP 桥接");
+    });
+    fallbackCb.addEventListener("change", () => {
+      savePreferences(fallbackCb.checked
+        ? "已开启关浏览器云端只读兜底 ✓"
+        : "已关闭云端只读兜底");
+    });
+    portInput.addEventListener("change", () => {
+      savePreferences("本机端口已保存 ✓");
+    });
+
+    const pairBtn = mkBtn("配对并连接", undefined, true, async () => {
       if (busy) return;
       busy = true;
-      saveBtn.disabled = revokeBtn.disabled = true;
-      statusLine.textContent = "正在保存…";
+      pairBtn.disabled = true;
+      statusLine.textContent = "正在校验一次性配对码…";
       statusLine.className = "wi-sp-status";
       try {
-        const reply = await mcp.save({
-          enabled: enabledCb.checked,
+        const reply = await mcp.pair({
           port: Number(portInput.value) || 21891,
-          pairToken: tokenInput.value.trim(),
+          code: codeInput.value.trim(),
           cloudFallback: fallbackCb.checked,
         });
-        tokenInput.value = "";
-        paintStatus(reply?.status);
-        setTimeout(() => refreshStatus(), 800);
+        codeInput.value = "";
+        applyStatus(reply?.status);
       } catch (err) {
         statusLine.textContent = String(err?.message || err);
         statusLine.className = "wi-sp-status wi-sp-error";
         statusLine.setAttribute("role", "alert");
       } finally {
         busy = false;
-        saveBtn.disabled = revokeBtn.disabled = false;
+        pairBtn.disabled = false;
       }
     });
 
     const revokeBtn = mkBtn("撤销授权", C.danger, false, async () => {
       if (busy) return;
       busy = true;
-      saveBtn.disabled = revokeBtn.disabled = true;
+      revokeBtn.disabled = true;
       try {
         const reply = await mcp.revoke();
-        tokenInput.value = "";
-        paintStatus(reply?.status);
+        codeInput.value = "";
+        applyStatus(reply?.status);
         if (reply?.confirmed !== false) {
-          statusLine.textContent = "已断开并确认清除本机 MCP 授权。";
+          statusLine.textContent = "已断开并撤销本机 MCP 设备授权。";
           statusLine.className = "wi-sp-status";
           statusLine.setAttribute("role", "status");
+        } else {
+          statusLine.textContent = reply?.status?.error || "扩展端已停用；本机 MCP 未运行，如需确保清除云端兜底凭据请运行 npx -y webbin-mcp --revoke。";
+          statusLine.className = "wi-sp-status wi-sp-error";
+          statusLine.setAttribute("role", "alert");
         }
       } catch (err) {
         statusLine.textContent = String(err?.message || err);
@@ -3938,7 +4025,7 @@
         statusLine.setAttribute("role", "alert");
       } finally {
         busy = false;
-        saveBtn.disabled = revokeBtn.disabled = false;
+        revokeBtn.disabled = false;
       }
     });
     revokeBtn.className = (revokeBtn.className ? revokeBtn.className + " " : "") + "wi-local-danger";
@@ -3947,7 +4034,8 @@
 
     function renderBody() {
       bodyEl.replaceChildren();
-      const desc = h("p", {}, "允许本机 AI 助手检索收藏或借浏览器登录态抓取网页与 B 站内容。凭据仅留在你本机，多 Agent 共用同一配对码。");
+      const paired = Boolean(lastStatus?.paired);
+      const desc = h("p", {}, "允许本机 AI 助手检索收藏或借浏览器登录态抓取网页与 B 站内容。随 AI 客户端按需启动，不留常驻后台。");
       desc.className = "wi-sp-note";
 
       const enableLabel = h("label", {}, enabledCb, h("span", {}, "开启桌面 MCP 桥接"));
@@ -3957,35 +4045,43 @@
       portField.className = "wi-sp-field";
       portField.firstChild.className = "wi-sp-field-label";
 
-      const pwdWrap = h("div", {}, tokenInput, eyeBtn);
-      pwdWrap.className = "wi-sp-pwd-wrap";
-      const tokenField = h("div", {}, h("span", {}, "本机配对码"), pwdWrap);
-      tokenField.className = "wi-sp-field";
-      tokenField.firstChild.className = "wi-sp-field-label";
-
-      const grid = h("div", {}, portField, tokenField);
-      grid.className = "wi-mcp-grid";
-
       const fbLabel = h("label", {}, fallbackCb, h("span", {}, "允许关闭浏览器后由本机 MCP 只读查询云端收藏"));
       fbLabel.className = "wi-mcp-toggle";
 
-      const cmdCode = h("code", {}, "npx -y webbin-mcp --pair");
-      cmdCode.className = "wi-mcp-code";
-      const guide = h("p", { "margin-top": "6px" }, "终端运行 ", cmdCode, " 获取配对码；取消勾选云端兜底或撤销授权即清除本机云端凭据。");
-      guide.className = "wi-sp-note";
+      if (!paired) {
+        const codeField = h("div", {}, h("span", {}, "一次性配对码（8 位数字）"), codeInput);
+        codeField.className = "wi-sp-field";
+        codeField.firstChild.className = "wi-sp-field-label";
 
-      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "10px" },
-        saveBtn, revokeBtn, refreshBtn);
+        const grid = h("div", {}, portField, codeField);
+        grid.className = "wi-mcp-grid";
 
-      bodyEl.append(desc, enableLabel, grid, fbLabel, guide, actions, statusLine);
-      if (lastStatus) paintStatus(lastStatus);
-      refreshStatus();
+        const cmdCode = h("code", {}, "npx -y webbin-mcp --pair");
+        cmdCode.className = "wi-mcp-code";
+        const guide = h("p", { "margin-top": "6px" }, "上方勾选会即时保存（未配对前不会后台探测）。运行 ", cmdCode, " 获取 5 分钟一次性配对码，用后即废。");
+        guide.className = "wi-sp-note";
+
+        const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "10px" },
+          pairBtn, refreshBtn);
+        bodyEl.append(desc, enableLabel, grid, fbLabel, guide, actions, statusLine);
+      } else {
+        const portWrap = h("div", { "margin-top": "8px", "max-width": "140px" }, portField);
+        const guide = h("p", { "margin-top": "6px" }, "已完成设备配对，上方开关修改即刻生效。切换或断开 Cloudflare 账号会自动同步/清理本机云端兜底凭据。");
+        guide.className = "wi-sp-note";
+
+        const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "10px" },
+          revokeBtn, refreshBtn);
+        bodyEl.append(desc, enableLabel, portWrap, fbLabel, guide, actions, statusLine);
+      }
+
+      if (lastStatus) applyStatus(lastStatus, { rebuild: false });
     }
 
     details.addEventListener("toggle", () => {
       if (!details.open) return;
       mounted = true;
       renderBody();
+      refreshStatus();
     });
     refreshStatus();
     return details;
@@ -4059,7 +4155,6 @@
     };
     const sync = getRuntime().createStoragePanel({
       extension: !!localMode,
-      inlineConfig: true,
       getInfo: async () => {
         const info = await library.info();
         updateConnState(info);
@@ -4117,13 +4212,14 @@
         paintSegBtn(b, cur === k);
       }
     };
-    for (const [k, label] of [["small", "小"], ["medium", "标准"], ["large", "大"], ["xlarge", "超大"]]) {
+    for (const [k, label] of [["xsmall", "极小"], ["small", "小"], ["medium", "标准"], ["large", "大"], ["xlarge", "超大"]]) {
       const b = mkSegBtn(label, () => {
         $storage.set("btnSize", k);
         applyButtonSize();
         paintBtnSize();
         toast(`悬浮图标大小: ${label} (${BTN_SIZE_MAP[k]}px)`);
       });
+      b.style.setProperty("padding", "5px 9px");
       b.title = `${label} (${BTN_SIZE_MAP[k]}px)`;
       sizeButtons[k] = b;
       btnSizes.append(b);
@@ -5327,7 +5423,7 @@
     }
 
     // ---- 消息区 ----
-    const msgs = h("div", { flex: "1", overflow: "auto", padding: "6px 2px", "min-height": "0" });
+    const msgs = h("div", { flex: "1", overflow: "auto", padding: "6px 2px", "min-height": "0", "overscroll-behavior": "contain" });
     const status = h("div", { "font-size": "11px", color: C.sub, padding: "0 2px 4px", "flex-shrink": "0" });
 
     // ---- 底部胶囊输入岛(StashDock Pill Composer Island) ----

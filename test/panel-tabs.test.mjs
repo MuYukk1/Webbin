@@ -129,8 +129,10 @@ check("拖动后居中与靠右预设均取消高亮", byButton("屏幕居中").
 click(byButton("屏幕居中"));
 check("点击预设位置清除自定义坐标并居中", !script.store.panel_xy && panel.parentElement.style.all()["justify-content"] === "center" && !panel.style.all().position);
 click(byButton("大"));
-check("设置页切换悬浮图标大尺寸即时生效并持久化", script.store.btn_size === "large" && script.btn?.offsetWidth === 56);
+check("设置页切换悬浮图标大尺寸即时生效并持久化", script.store.btn_size === "large" && script.btn?.offsetWidth === 46);
+click(byButton("极小"));
+check("设置页切换悬浮图标极小尺寸即时生效并持久化", script.store.btn_size === "xsmall" && script.btn?.offsetWidth === 28);
 click(byButton("小"));
-check("设置页切换悬浮图标小尺寸即时生效并持久化", script.store.btn_size === "small" && script.btn?.offsetWidth === 36);
+check("设置页切换悬浮图标小尺寸即时生效并持久化", script.store.btn_size === "small" && script.btn?.offsetWidth === 34);
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;

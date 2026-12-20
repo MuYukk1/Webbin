@@ -74,24 +74,24 @@ const mcpCloudFallback = document.querySelector("#mcp-cloud-fallback");
 const mcpRevoke = document.querySelector("#mcp-revoke");
 const mcpResult = document.querySelector("#mcp-result");
 
+let lastMcpStatus = null;
+
 function paintMcpStatus(status) {
   if (!status) return;
+  lastMcpStatus = status;
   mcpEnabled.checked = status.enabled === true;
   mcpPort.value = String(status.port || 21891);
   mcpCloudFallback.checked = status.cloudFallback === true;
-  if (status.hasPairToken) mcpToken.placeholder = "已保存配对码（更换时重新粘贴）";
-  else mcpToken.placeholder = "运行 --pair 获取";
+  mcpToken.placeholder = status.paired ? "已配对（重新配对时输入新 8 位配对码）" : "如 4827 1936（5 分钟有效）";
   const map = {
-    disabled: "未开启",
-    connecting: "正在连接本机 MCP 服务…",
+    disabled: status.paired ? "已配对（当前已暂停）" : "未配对",
+    connecting: "正在连接本机 MCP…",
     connected: `已连接 127.0.0.1:${status.port}`,
-    auth_error: status.error || "配对码无效",
-    pending_revoke: status.error || "扩展已停用，但本机 MCP 未运行，尚未确认清除云端凭据。可运行 node integrations/mcp/server.mjs --clear-cloud 立即清除。",
-    disconnected: status.pendingClearCloud
-      ? "已关闭云端兜底（等待本机 MCP 上线后自动清除，不影响本地配对）。"
-      : (status.error || "等待本机 MCP 服务启动…"),
+    auth_error: status.error || "设备授权已失效，请重新配对。",
+    pending_revoke: status.error || "扩展端已停用，但本机 MCP 未运行，尚未确认清除云端兜底凭据。下次启动 MCP 会自动清除，或运行 npx -y webbin-mcp --revoke 立即清除。",
+    disconnected: status.error || "已配对，等待 AI 客户端启动 Webbin MCP…",
   };
-  mcpResult.textContent = map[status.state] || "未开启";
+  mcpResult.textContent = map[status.state] || "未配对";
   mcpResult.dataset.error = (status.state === "auth_error" || status.state === "pending_revoke") ? "true" : "false";
 }
 
@@ -101,24 +101,45 @@ async function sendMcpMessage(msg) {
   return reply;
 }
 
-mcpForm?.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const btn = mcpForm.querySelector("button[type=submit]");
-  btn.disabled = true;
-  mcpResult.textContent = "正在保存…";
+async function autoSaveMcpToggle() {
   try {
     const reply = await sendMcpMessage({
       type: "webbin-local/mcp-save",
       config: {
         enabled: mcpEnabled.checked,
         port: Number(mcpPort.value) || 21891,
-        pairToken: mcpToken.value.trim(),
         cloudFallback: mcpCloudFallback.checked,
       },
     });
+    paintMcpStatus(reply?.status);
+  } catch (err) {
+    mcpResult.textContent = err.message;
+    mcpResult.dataset.error = "true";
+  }
+}
+mcpEnabled?.addEventListener("change", autoSaveMcpToggle);
+mcpCloudFallback?.addEventListener("change", autoSaveMcpToggle);
+
+mcpForm?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const btn = mcpForm.querySelector("button[type=submit]");
+  btn.disabled = true;
+  const code = mcpToken.value.trim();
+  const port = Number(mcpPort.value) || 21891;
+  mcpResult.textContent = code || !lastMcpStatus?.paired ? "正在校验一次性配对码…" : "正在保存…";
+  try {
+    const reply = (code || !lastMcpStatus?.paired)
+      ? await sendMcpMessage({
+          type: "webbin-local/mcp-pair",
+          payload: { port, code, cloudFallback: mcpCloudFallback.checked },
+        })
+      : await sendMcpMessage({
+          type: "webbin-local/mcp-save",
+          config: { enabled: mcpEnabled.checked, port, cloudFallback: mcpCloudFallback.checked },
+        });
     mcpToken.value = "";
     paintMcpStatus(reply?.status);
-    setTimeout(() => sendMcpMessage({ type: "webbin-local/mcp-status" }).then((r) => paintMcpStatus(r?.status)).catch(() => {}), 800);
+    setTimeout(() => sendMcpMessage({ type: "webbin-local/mcp-status" }).then((r) => paintMcpStatus(r?.status)).catch(() => {}), 600);
   } catch (err) {
     mcpResult.textContent = err.message;
     mcpResult.dataset.error = "true";
@@ -134,8 +155,11 @@ mcpRevoke?.addEventListener("click", async () => {
     mcpToken.value = "";
     paintMcpStatus(reply?.status);
     if (reply?.confirmed !== false) {
-      mcpResult.textContent = "已断开并确认清除本机 MCP 授权。";
+      mcpResult.textContent = "已断开并撤销本机 MCP 设备授权。";
       mcpResult.dataset.error = "false";
+    } else {
+      mcpResult.textContent = reply?.status?.error || "扩展端已停用；本机 MCP 未运行，如需清除云端凭据请运行 npx -y webbin-mcp --revoke。";
+      mcpResult.dataset.error = "true";
     }
   } catch (err) {
     mcpResult.textContent = err.message;

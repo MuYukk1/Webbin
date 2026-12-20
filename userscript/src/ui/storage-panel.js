@@ -99,13 +99,12 @@ function safeEndpoint(value) {
   }
 }
 
-export function createStoragePanel({ getInfo, action, extension, inlineConfig, makeButton, playAnim, onChanged } = {}) {
+export function createStoragePanel({ getInfo, action, extension, makeButton, playAnim, onChanged } = {}) {
   if (typeof getInfo !== "function") throw new TypeError("createStoragePanel 需要 getInfo 函数");
   if (typeof action !== "function") throw new TypeError("createStoragePanel 需要 action 函数");
   const doc = globalThis.document;
   if (!doc || typeof doc.createElement !== "function") throw new TypeError("createStoragePanel 需要浏览器 DOM 环境");
   const isExtension = extension === true;
-  const useInlineConfig = inlineConfig === true;
 
   let info = null;
   let loadError = "";
@@ -213,7 +212,7 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
     busy = name;
     pendingConfirm = null;
     notice = {
-      text: name === "configure" && useInlineConfig ? "正在验证并连接 Cloudflare…" : PENDING_TEXT[name],
+      text: name === "configure" ? "正在验证并连接 Cloudflare…" : PENDING_TEXT[name],
       isError: false,
     };
     render();
@@ -222,13 +221,13 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
         ? { ...payload, session: info.session } : payload))
       .then(() => {
         busy = "";
-        if ((name === "configure" && useInlineConfig) || name === "disconnect") {
+        if (name === "configure" || name === "disconnect") {
           draftEndpoint = null;
           draftToken = "";
           showToken = false;
         }
         notice = {
-          text: name === "configure" && useInlineConfig ? "已验证并连接 Cloudflare 账号。" : DONE_TEXT[name],
+          text: name === "configure" ? "已验证并连接 Cloudflare 账号。" : DONE_TEXT[name],
           isError: false,
         };
         if (["configure", "sync", "moveToAccount", "disconnect"].includes(name)) onChanged?.();
@@ -236,7 +235,7 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
       })
       .catch((error) => {
         busy = "";
-        const label = name === "configure" && useInlineConfig ? "连接 Cloudflare " : ACTION_LABELS[name];
+        const label = name === "configure" ? "连接 Cloudflare " : ACTION_LABELS[name];
         notice = { text: `${label}失败：${message(error)}`, isError: true };
         render();
       });
@@ -424,42 +423,18 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
     }
     if (v.warning) lines.push(el("p", { class: "wi-sp-error" }, v.warning));
 
-    if (useInlineConfig) {
-      const { formGrid, submit } = inlineConfigForm(v);
-      if (v.connected) {
-        lines.push(el("p", { class: "wi-sp-hint" }, isExtension
-          ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。"
-          : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
-      }
-      actions.className = "wi-local-actions wi-sp-upload-actions";
-      actions.append(button(v.connected ? "保存并连接" : "连接 Cloudflare", submit, {
-        variant: (!v.connected || v.localIds.length === 0) ? "primary" : undefined,
-        title: "验证 Worker 地址与 Token 并连接",
-      }));
-      if (v.connected) {
-        actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
-        if (v.localIds.length > 0) {
-          actions.append(button(`上传本地条目（${v.localIds.length}）`, () => ask(moveSpec(v)), {
-            variant: "primary",
-            title: "将本机条目上传到云端统一管理",
-          }));
-        }
-        if (v.paused) actions.append(button("继续同步", () => run("resume")));
-        else if (v.running || v.pending) actions.append(button("暂停同步", () => run("pause")));
-        if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
-        actions.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
-      }
-      return el("section", { class: "wi-local-row wi-sp-section" },
-        el("h3", null, "Cloudflare"),
-        el("div", { class: "wi-sp-upload-meta" }, ...lines),
-        formGrid,
-        actions);
-    }
-
+    const { formGrid, submit } = inlineConfigForm(v);
     if (v.connected) {
       lines.push(el("p", { class: "wi-sp-hint" }, isExtension
         ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。"
         : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
+    }
+    actions.className = "wi-local-actions wi-sp-upload-actions";
+    actions.append(button(v.connected ? "保存并连接" : "连接 Cloudflare", submit, {
+      variant: (!v.connected || v.localIds.length === 0) ? "primary" : undefined,
+      title: "验证 Worker 地址与 Token 并连接",
+    }));
+    if (v.connected) {
       actions.append(button("立即同步", () => run("sync"), { title: "拉取云端更新并继续发送待同步任务" }));
       if (v.localIds.length > 0) {
         actions.append(button(`上传本地条目（${v.localIds.length}）`, () => ask(moveSpec(v)), {
@@ -470,28 +445,13 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
       if (v.paused) actions.append(button("继续同步", () => run("resume")));
       else if (v.running || v.pending) actions.append(button("暂停同步", () => run("pause")));
       if (v.failed) actions.append(button("重试失败项", () => ask(retrySpec(v))));
+      actions.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
     }
-
-    const connection = v.connected ? el("div", { class: "wi-local-actions wi-sp-upload-actions" }) : actions;
-    connection.append(button("配置 Cloudflare", () => run("configure"), {
-      variant: v.connected ? undefined : "primary", title: "打开连接设置",
-    }));
-    if (v.connected) {
-      connection.append(button("断开连接", () => ask(disconnectSpec(v)), { variant: "danger" }));
-    }
-
-    if (!v.connected && !v.failed && !v.lastError && !v.warning) {
-      return el("section", { class: "wi-local-row wi-sp-section" },
-        el("div", { class: "wi-sp-head" },
-          el("div", null, el("h3", null, "Cloudflare"), ...lines),
-          actions));
-    }
-    actions.className = "wi-local-actions wi-sp-upload-actions";
     return el("section", { class: "wi-local-row wi-sp-section" },
       el("h3", null, "Cloudflare"),
       el("div", { class: "wi-sp-upload-meta" }, ...lines),
-      actions,
-      v.connected ? connection : null);
+      formGrid,
+      actions);
   }
 
   function confirmBox() {
