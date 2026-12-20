@@ -62,6 +62,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      id-token: write
     steps:
       - name: 检出仓库
         uses: actions/checkout@v4
@@ -103,6 +104,7 @@ jobs:
             echo "### 下载说明"
             echo "- **浏览器扩展（Chrome / Edge）**：下载 \`webbin-browser-extension-${TAG}.zip\`，解压后在扩展管理页开启「开发者模式」并「加载已解压的扩展程序」。详见 [扩展说明](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/extension/README.md)。"
             echo "- **油猴脚本（Tampermonkey）**：下载 \`webbin.user.js\` 导入，或直接从已部署的 Cloudflare Worker 地址 \`/userscript.user.js\` 安装/更新。"
+            echo "- **桌面 MCP 桥接（npm）**：直接运行 \`npx -y webbin-mcp --pair\`，并在 AI 客户端配置 \`npx -y webbin-mcp\` 即可接入。"
             echo ""
             if [ -n "${PREV_TAG}" ]; then
               echo "### 更新记录（${PREV_TAG} → ${TAG}）"
@@ -120,3 +122,21 @@ jobs:
             --target "${GITHUB_SHA}" \
             --title "Webbin ${TAG}" \
             --notes-file "${NOTES_FILE}"
+
+      - name: 同步发布 webbin-mcp 到 npm（Trusted Publishing）
+        working-directory: integrations/mcp
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if npm view "webbin-mcp@${VERSION}" version >/dev/null 2>&1; then
+            echo "webbin-mcp@${VERSION} 已存在于 npm，跳过发布。"
+            exit 0
+          fi
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            pkg.version = process.env.VERSION;
+            writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+          '
+          npm install -g npm@latest --no-audit --no-fund
+          npm publish --provenance --access public

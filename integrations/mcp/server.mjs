@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { clearCloudFallback, ensureConfig, getConfigPath, loadConfig, rotatePairToken } from "./config.mjs";
-import { callBridge, cancelBridgeCall, ensureBridgeRunning, probeBridge } from "./bridge.mjs";
+import { callBridge, cancelBridgeCall, ensureBridgeRunning, probeBridge, stopBridge } from "./bridge.mjs";
 import { MCP_TOOLS, TOOL_NAMES } from "./tools.mjs";
 
-const SERVER_INFO = { name: "webbin-mcp", version: "0.11.1" };
+const SERVER_INFO = { name: "webbin-mcp", version: "0.11.3" };
 const SUPPORTED_PROTOCOLS = ["2025-03-26", "2024-11-05"];
 
 export function createMcpHandler({ invoke, onCancel } = {}) {
@@ -133,6 +134,23 @@ export async function revokeLocalBridge({ configDir, rotate = true, clearCloud =
 
 async function runCli() {
   const args = process.argv.slice(2);
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("webbin-mcp — Webbin 桌面浏览器扩展 MCP 桥接（无密钥、空闲自动退出）");
+    console.log("用法:");
+    console.log("  npx -y webbin-mcp                 以 MCP stdio 模式运行（写入 AI 客户端 mcp.json）");
+    console.log("  npx -y webbin-mcp --pair          查看/生成本机配对码并启动桥接");
+    console.log("  npx -y webbin-mcp --status        查看桥接与扩展连接状态");
+    console.log("  npx -y webbin-mcp --stop          立即停止本机桥接进程（空闲 10 分钟也会自动退出）");
+    console.log("  npx -y webbin-mcp --rotate        断开旧会话并重置配对码");
+    console.log("  npx -y webbin-mcp --clear-cloud   清除本机缓存的 Cloudflare 云端兜底凭据");
+    console.log("  npx -y webbin-mcp --revoke        断开连接、清除云端凭据并重置配对码");
+    return;
+  }
+  if (args.includes("--stop")) {
+    const stopped = await stopBridge();
+    console.log(stopped ? "已停止本机 Webbin MCP 桥接进程。" : "当前没有正在运行的 Webbin MCP 桥接进程。");
+    return;
+  }
   if (args.includes("--clear-cloud")) {
     const cfg = clearCloudFallback();
     try {
@@ -175,6 +193,7 @@ async function runCli() {
     console.log(`桥接状态: ${health?.ok ? "运行中" : "未启动"}`);
     console.log(`扩展连接: ${health?.extensionConnected ? `已连接 (v${health.extensionVersion || "?"})` : "未连接"}`);
     console.log(`关浏览器云端兜底: ${health?.cloudFallbackEnabled ? "已开启" : "未开启"}`);
+    console.log("空闲自动退出: 10 分钟无调用自动停止（也可运行 --stop 立即停止）");
     console.log(`配置文件: ${getConfigPath()}`);
     return;
   }
@@ -207,9 +226,15 @@ async function runCli() {
   });
 }
 
-const isMain = process.argv[1]
-  && pathToFileURL(resolve(process.argv[1])).href.toLowerCase() === import.meta.url.toLowerCase();
-if (isMain) {
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]).toLowerCase() === realpathSync(fileURLToPath(import.meta.url)).toLowerCase();
+  } catch {
+    return resolve(process.argv[1]).toLowerCase() === resolve(fileURLToPath(import.meta.url)).toLowerCase();
+  }
+}
+if (isDirectExecution()) {
   runCli().catch((err) => {
     console.error("[webbin-mcp]", err);
     process.exit(1);

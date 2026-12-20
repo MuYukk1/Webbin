@@ -1,0 +1,39 @@
+{
+  "name": "webbin-mcp",
+  "version": "0.11.3",
+  "description": "Zero-dependency local MCP bridge for the Webbin browser extension (saved library search/read, webpage & Bilibili subtitle/comment capture, batch jobs, idle auto-exit).",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MuYukk1/Webbin.git",
+    "directory": "integrations/mcp"
+  },
+  "homepage": "https://github.com/MuYukk1/Webbin#readme",
+  "bugs": {
+    "url": "https://github.com/MuYukk1/Webbin/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "webbin",
+    "bilibili",
+    "read-it-later",
+    "browser-extension"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "webbin-mcp": "server.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "bridge.mjs",
+    "tools.mjs",
+    "config.mjs",
+    "ws.mjs",
+    "cloud-fallback.mjs",
+    "README.md"
+  ]
+}

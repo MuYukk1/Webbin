@@ -108,6 +108,18 @@ console.log("悬浮球位置记忆/复位");
   try { b.dispatch("pointerup", { pointerId: 1 }); } catch { /* 面板渲染不在本测试范围 */ }
   check("未拖动不写坐标(点击路径未被破坏)", !("btnX" in r.raw) && !("btnY" in r.raw), JSON.stringify(r.store));
 }
+{
+  const rSmall = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "small", btnX: 1500, btnY: 1500 } });
+  check("悬浮图标小尺寸生效(36px)且钳制边界同步调整", rSmall.btn?.offsetWidth === 36 && rSmall.btn?.offsetLeft === 964 && rSmall.btn?.offsetTop === 664,
+    `w=${rSmall.btn?.offsetWidth} x=${rSmall.btn?.offsetLeft} y=${rSmall.btn?.offsetTop}`);
+  const rLarge = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "large", btnX: 1500, btnY: 1500 } });
+  check("悬浮图标大尺寸生效(56px)且钳制边界同步调整", rLarge.btn?.offsetWidth === 56 && rLarge.btn?.offsetLeft === 944 && rLarge.btn?.offsetTop === 644,
+    `w=${rLarge.btn?.offsetWidth} x=${rLarge.btn?.offsetLeft} y=${rLarge.btn?.offsetTop}`);
+  const rXLarge = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "xlarge" } });
+  check("悬浮图标超大尺寸生效(66px)", rXLarge.btn?.offsetWidth === 66, `w=${rXLarge.btn?.offsetWidth}`);
+  const rBad = load({ innerWidth: 1000, innerHeight: 700, store: { btn_size: "invalid" } });
+  check("非法图标尺寸值回退默认(46px)", rBad.btn?.offsetWidth === 46, `w=${rBad.btn?.offsetWidth}`);
+}
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail ? 1 : 0;

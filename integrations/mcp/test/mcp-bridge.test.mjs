@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
 import { loadConfig, saveCloudFallback } from "../config.mjs";
-import { ensureBridgeRunning, PROTOCOL_VERSION, startBridgeServer } from "../bridge.mjs";
+import { ensureBridgeRunning, probeBridge, PROTOCOL_VERSION, startBridgeServer, stopBridge } from "../bridge.mjs";
 import { createMcpHandler, revokeLocalBridge } from "../server.mjs";
 import { createMcpBridgeClient } from "../../../extension/src/mcp-handler.js";
 
@@ -592,5 +592,58 @@ test("CLI revoke kills live session, slow cloud creds race cannot re-enable fall
     await extClient.revoke();
     await bridge.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bridge waits briefly for waking extension, auto-exits when idle, and supports stopBridge", async () => {
+  const dir = makeTempDir();
+  let idleExited = false;
+  const bridge = await startBridgeServer({
+    configDir: dir,
+    port: 0,
+    idleTimeoutMs: 280,
+    waitForExtensionMs: 2000,
+    onIdleExit: () => { idleExited = true; },
+  });
+  const cfg = bridge.getConfig();
+  const extClient = createMcpBridgeClient({
+    version: "0.11.3",
+    serviceCall: async (req) => {
+      if (req.type === "api" && req.path === "/api/groups") return { groups: [{ id: "default", name: "默认" }] };
+      throw new Error("unexpected");
+    },
+  });
+  try {
+    // Call dispatch BEFORE extension connects; extension connects 120ms later and call succeeds on first try!
+    const callPromise = bridge.dispatch("list_groups");
+    setTimeout(() => {
+      extClient.applyConfig({ enabled: true, port: bridge.port, pairToken: cfg.pairToken, cloudFallback: false });
+    }, 120);
+    const res = await callPromise;
+    assert.equal(res.groups.length, 1);
+
+    // Wait for idle auto-exit (280ms)
+    await waitFor(() => idleExited === true, 3000);
+    assert.equal(await probeBridge({ ...cfg, port: bridge.port }), null);
+  } finally {
+    await extClient.revoke();
+    await bridge.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // Test stopBridge()
+  const dir2 = makeTempDir();
+  const b2 = await startBridgeServer({ configDir: dir2, port: 0, idleTimeoutMs: 0 });
+  const { writeFileSync, readFileSync } = await import("node:fs");
+  const cfgPath = join(dir2, "mcp-bridge.json");
+  const raw = JSON.parse(readFileSync(cfgPath, "utf8"));
+  writeFileSync(cfgPath, JSON.stringify({ ...raw, port: b2.port }, null, 2));
+  try {
+    const stopped = await stopBridge(dir2);
+    assert.equal(stopped, true);
+    assert.equal(await probeBridge({ ...raw, port: b2.port }), null);
+  } finally {
+    await b2.close();
+    rmSync(dir2, { recursive: true, force: true });
   }
 });

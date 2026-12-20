@@ -549,7 +549,7 @@ export function createMcpBridgeClient({ serviceCall, version, onRevokeConfirmed,
     if (!hasPending && (!config.enabled || !config.pairToken || state === "auth_error")) return;
     if (reconnectTimer) return;
     const wait = reconnectDelay;
-    reconnectDelay = Math.min(15000, reconnectDelay * 2);
+    reconnectDelay = Math.min(4000, reconnectDelay * 2);
     reconnectTimer = setTimeout(() => {
       reconnectTimer = null;
       connect();
@@ -831,7 +831,7 @@ export function createMcpBridgeClient({ serviceCall, version, onRevokeConfirmed,
       const pending = prev.pendingRevoke || { port: prev.port || 21891, pairToken: prev.pairToken, at: Date.now() };
       config = { enabled: false, port: prev.port || 21891, pairToken: "", cloudFallback: false, pendingClearCloud: false, pendingRevoke: pending };
       state = "pending_revoke";
-      lastError = "扩展已停用并终止任务，但本机 MCP 服务未运行，尚未确认清除本机云端兜底凭据。请重启服务自动清除，或在终端运行 node integrations/mcp/server.mjs --clear-cloud。";
+      lastError = "扩展已停用并终止任务，但本机 MCP 服务未运行，尚未确认清除本机云端兜底凭据。请重启服务自动清除，或在终端运行 npx -y webbin-mcp --clear-cloud。";
       scheduleReconnect();
       return { confirmed: false, pendingRevoke: pending, status: getStatus() };
     }

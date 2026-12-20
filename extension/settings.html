@@ -57,9 +57,9 @@
             <p class="intro">本机多个 AI 客户端共用同一配对码与桥接端口，无需重复配置。</p>
           </div>
           <ol class="guide-list">
-            <li>终端运行获取本机配对码并粘贴到上方：<br><code>node integrations/mcp/server.mjs --pair</code></li>
-            <li>在各 AI 客户端的 MCP 配置中填入无密钥命令：<br><code>node &lt;仓库路径&gt;/integrations/mcp/server.mjs</code></li>
-            <li>可选：把 <code>integrations/skill/SKILL.md</code> 放进客户端技能目录，获得自动先查库与预算控制。</li>
+            <li>终端运行获取本机配对码并粘贴到上方：<br><code>npx -y webbin-mcp --pair</code></li>
+            <li>在各 AI 客户端的 MCP 配置中填入无密钥命令：<br><code>npx -y webbin-mcp</code>（空闲 10 分钟自动退出，无后台残留）</li>
+            <li>可选：把仓库内 <code>integrations/skill/SKILL.md</code> 放进客户端技能目录，获得自动先查库与预算控制。</li>
           </ol>
         </section>
       </div>

@@ -6,11 +6,13 @@ import { clearCloudFallback, ensureConfig, loadConfig, rotatePairToken, saveClou
 import { createCloudFallback } from "./cloud-fallback.mjs";
 import { safeEqual, upgradeWebSocket } from "./ws.mjs";
 
-const VERSION = "0.11.1";
+const VERSION = "0.11.3";
 export const PROTOCOL_VERSION = 2;
 const HEARTBEAT_MS = 20000;
 const AUTH_TIMEOUT_MS = 5000;
 const RPC_TIMEOUT_MS = 180000;
+const DEFAULT_IDLE_MS = 10 * 60 * 1000;
+const DEFAULT_WAKE_WAIT_MS = 5000;
 
 function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
@@ -29,14 +31,53 @@ function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
   });
 }
 
-export async function startBridgeServer({ configDir, port: portOverride, fetchImpl, rpcTimeoutMs = RPC_TIMEOUT_MS } = {}) {
+export async function startBridgeServer({
+  configDir,
+  port: portOverride,
+  fetchImpl,
+  rpcTimeoutMs = RPC_TIMEOUT_MS,
+  idleTimeoutMs = 0,
+  waitForExtensionMs = 0,
+  onIdleExit,
+} = {}) {
   let cfg = ensureConfig(configDir);
   const listenPort = portOverride !== undefined ? portOverride : cfg.port;
   const fallback = createCloudFallback(() => loadConfig(configDir) || cfg, fetchImpl);
 
+  const startedAt = Date.now();
+  let lastActivityAt = startedAt;
   let extConn = null;
   let extInfo = { connected: false, version: "", connectedAt: 0 };
   const pendingRpc = new Map();
+  let extConnectWaiters = [];
+  let closed = false;
+  let idleTimer = null;
+
+  function touchActivity() {
+    lastActivityAt = Date.now();
+  }
+
+  function resolveExtConnectWaiters(connected) {
+    const list = extConnectWaiters;
+    extConnectWaiters = [];
+    for (const fn of list) {
+      try { fn(connected); } catch {}
+    }
+  }
+
+  function waitForExtensionConnect(timeoutMs) {
+    if (extConn && !extConn.closed) return Promise.resolve(true);
+    if (!timeoutMs || timeoutMs <= 0) return Promise.resolve(false);
+    return new Promise((resolve) => {
+      const done = (ok) => {
+        clearTimeout(timer);
+        extConnectWaiters = extConnectWaiters.filter((f) => f !== done);
+        resolve(ok);
+      };
+      const timer = setTimeout(() => done(false), timeoutMs);
+      extConnectWaiters.push(done);
+    });
+  }
 
   function rejectAllPending(reason) {
     for (const [id, entry] of pendingRpc.entries()) {
@@ -86,7 +127,12 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
   }
 
   async function dispatch(method, params = {}, opts = {}) {
+    touchActivity();
     cfg = loadConfig(configDir) || cfg;
+    if ((!extConn || extConn.closed) && waitForExtensionMs > 0 && Date.now() - startedAt < waitForExtensionMs + 3000) {
+      const remain = Math.max(0, Math.min(waitForExtensionMs, waitForExtensionMs + 3000 - (Date.now() - startedAt)));
+      if (remain > 0) await waitForExtensionConnect(remain);
+    }
     if (method === "webbin_status") {
       return {
         bridge_version: VERSION,
@@ -95,6 +141,7 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
         extension_version: extInfo.version || null,
         cloud_fallback_enabled: Boolean(cfg.cloudFallback?.enabled),
         cloud_fallback_endpoint: cfg.cloudFallback?.endpoint || null,
+        idle_timeout_ms: idleTimeoutMs,
       };
     }
 
@@ -262,7 +309,9 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
         }
         extConn = conn;
         extInfo = { connected: true, version: String(msg.version || ""), connectedAt: Date.now() };
+        touchActivity();
         conn.send({ type: "auth_ok", version: VERSION, cloudFallbackEnabled: Boolean(cfg.cloudFallback?.enabled) });
+        resolveExtConnectWaiters(true);
         return;
       }
 
@@ -331,19 +380,58 @@ export async function startBridgeServer({ configDir, port: portOverride, fetchIm
     });
   });
 
+  const closeBridge = (reason = "bridge shutting down") => new Promise((resolve) => {
+    if (closed) { resolve(); return; }
+    closed = true;
+    if (idleTimer) { clearInterval(idleTimer); idleTimer = null; }
+    resolveExtConnectWaiters(false);
+    if (extConn && !extConn.closed) extConn.close(1000, reason);
+    rejectAllPending("桥接服务已关闭");
+    server.close(() => resolve());
+    server.closeAllConnections?.();
+  });
+
+  if (idleTimeoutMs > 0) {
+    const checkEvery = Math.min(15000, Math.max(50, Math.floor(idleTimeoutMs / 4)));
+    idleTimer = setInterval(() => {
+      if (closed || pendingRpc.size > 0) return;
+      if (Date.now() - lastActivityAt >= idleTimeoutMs) {
+        closeBridge("bridge idle timeout").then(() => onIdleExit?.());
+      }
+    }, checkEvery);
+    idleTimer.unref?.();
+  }
+
   return {
     port: server.address().port,
     server,
     getConfig: () => loadConfig(configDir) || cfg,
     dispatch,
     cancelExtensionCall,
-    close: () => new Promise((resolve) => {
-      if (extConn && !extConn.closed) extConn.close(1001, "bridge shutting down");
-      rejectAllPending("桥接服务已关闭");
-      server.close(() => resolve());
-      server.closeAllConnections?.();
-    }),
+    close: () => closeBridge("bridge shutting down"),
   };
+}
+
+export async function stopBridge(configDir) {
+  const cfg = loadConfig(configDir);
+  if (!cfg) return false;
+  const existing = await probeBridge(cfg);
+  if (!existing) return false;
+  try {
+    const resp = await fetch(`http://127.0.0.1:${cfg.port}/shutdown`, {
+      method: "POST",
+      headers: { "x-bridge-token": cfg.pairToken },
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!resp.ok) return false;
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 80));
+      if (!(await probeBridge(cfg))) return true;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function probeBridge(cfg) {
@@ -444,7 +532,15 @@ export async function cancelBridgeCall(id, reason = "AI 请求已取消", config
 }
 
 if (process.argv.includes("--daemon")) {
-  startBridgeServer().catch((err) => {
+  const rawIdle = process.env.WEBBIN_MCP_IDLE_MS;
+  const idleTimeoutMs = rawIdle !== undefined && Number.isFinite(Number(rawIdle))
+    ? Math.max(0, Number(rawIdle))
+    : DEFAULT_IDLE_MS;
+  startBridgeServer({
+    idleTimeoutMs,
+    waitForExtensionMs: DEFAULT_WAKE_WAIT_MS,
+    onIdleExit: () => process.exit(0),
+  }).catch((err) => {
     console.error("[webbin-bridge]", err);
     process.exit(1);
   });

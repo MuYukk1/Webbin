@@ -13,8 +13,8 @@ test("standalone install: no Worker, same library across sites, lazy startup and
   }
   const page = site("www.bilibili.com","/bangumi/play/ep23");
   assert.ok(page.btn);
-  assert.equal(reads.length,2);
-  assert.ok(reads.every(k=>["btnX","btnY"].includes(k)));
+  assert.equal(reads.length,3);
+  assert.ok(reads.every(k=>["btnX","btnY","btn_size"].includes(k)));
   page.menus[0][1]();
   await settle();
   click(byText(page.docEl,"保存到收集箱","BUTTON"));
@@ -22,7 +22,7 @@ test("standalone install: no Worker, same library across sites, lazy startup and
   assert.equal(Object.keys(storeBox.raw).filter(k=>k.startsWith("webbin.v1.item:")).length,1);
   reads.length = 0;
   const other = site("example.com","/new");
-  assert.ok(reads.every(k=>["btnX","btnY"].includes(k)));
+  assert.ok(reads.every(k=>["btnX","btnY","btn_size"].includes(k)));
   other.menus[0][1]();
   click(tabButton(other.docEl,"已保存"));
   await settle();
