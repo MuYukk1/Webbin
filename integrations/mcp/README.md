@@ -17,9 +17,9 @@ Webbin 桌面浏览器扩展的零依赖本地 MCP 桥接（需 Node.js 22+）�
 ```text
 请帮我接入 Webbin 桌面 MCP（npm 包：webbin-mcp，需 Node.js >= 22）：
 1. 在当前 AI 客户端的 MCP 配置文件中添加无密钥配置：
-   server 名称为 "webbin"，command 为 "npx"，args 为 ["-y", "webbin-mcp"]（不要在配置中写入任何 Token 或密码）。
-2. 在终端运行 `npx -y webbin-mcp --pair`，把输出的 8 位一次性配对码和端口号发给我（5 分钟内有效、使用一次后立即失效），我会在 Webbin 浏览器扩展面板的「设置 → 桌面 MCP 桥接」里输入并点击「配对并连接」。
-3. 完成后提醒我重载或重启 MCP 连接。
+   server 名称为 "webbin"，command 为 "npx"（Windows 如需指定扩展名则用 "npx.cmd"），args 为 ["-y", "webbin-mcp"]（不要在配置中写入任何 Token 或密码）。
+2. 先提醒我重载/刷新当前 AI 客户端的 MCP 服务（让客户端正式拉起 webbin-mcp 监听本机端口），随后再帮我运行 `npx -y webbin-mcp --pair`，把输出的 8 位一次性配对码和端口号发给我（5 分钟内有效、使用一次后立即失效）。
+3. 我会在 Webbin 浏览器扩展面板的「设置 → 桌面 MCP 桥接」里输入配对码并点击「配对并连接」。
 ```
 
 ### 方式 B：手动配置（3 步）

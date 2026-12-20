@@ -1,6 +1,6 @@
 {
   "name": "webbin-mcp",
-  "version": "0.12.0",
+  "version": "0.12.1",
   "description": "Zero-dependency single-process MCP server & local bridge for the Webbin browser extension (one-time pairing, saved library search/read, webpage & Bilibili capture).",
   "type": "module",
   "license": "MIT",

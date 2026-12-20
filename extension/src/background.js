@@ -98,16 +98,17 @@ async function handleMcpUi(message) {
       };
     }
     const reply = await sendToOffscreen({ type: "webbin-local/offscreen-mcp-status" }).catch(() => null);
+    const live = reply?.status;
     return {
       ok: true,
-      status: reply?.status || {
+      status: {
         enabled: prev.enabled,
         port: prev.port,
         paired: Boolean(prev.deviceToken),
         cloudFallback: prev.cloudFallback,
         pendingRevoke: Boolean(prev.pendingRevoke?.deviceToken),
-        state: prev.pendingRevoke?.deviceToken ? "pending_revoke" : (prev.enabled && prev.deviceToken ? "disconnected" : "disabled"),
-        error: "",
+        state: live?.state || (prev.pendingRevoke?.deviceToken ? "pending_revoke" : (prev.enabled && prev.deviceToken ? "disconnected" : "disabled")),
+        error: live?.error || "",
       },
     };
   }
@@ -136,6 +137,10 @@ async function handleMcpUi(message) {
       pendingRevoke: prev.pendingRevoke,
     });
     if (!prev.deviceToken && !prev.pendingRevoke?.deviceToken) {
+      const hasOffscreen = (await chrome.runtime.getContexts({ contextTypes: ["OFFSCREEN_DOCUMENT"], documentUrls: [offscreenUrl] })).length > 0;
+      if (hasOffscreen) {
+        await sendToOffscreen({ type: "webbin-local/offscreen-mcp-apply", config: nextCfg }).catch(() => {});
+      }
       return {
         ok: true,
         confirmed: true,

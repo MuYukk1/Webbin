@@ -1,3 +1,12 @@
+[data-wi-ui], [data-wi-ui] * {
+  scrollbar-width: thin;
+  scrollbar-color: var(--wi-border, rgba(24, 24, 27, 0.14)) transparent;
+}
+[data-wi-ui] ::-webkit-scrollbar { width: 8px; height: 8px; }
+[data-wi-ui] ::-webkit-scrollbar-thumb { background: var(--wi-border, rgba(24, 24, 27, 0.14)); border-radius: 4px; }
+[data-wi-ui] ::-webkit-scrollbar-thumb:hover { background: var(--wi-sub, #68686f); }
+[data-wi-ui] ::-webkit-scrollbar-track, [data-wi-ui] ::-webkit-scrollbar-corner { background: transparent; }
+
 [data-wi-ui] .wi-local-settings {
   --local-bg: var(--wi-bg, #fbfbfa);
   --local-bg2: var(--wi-bg2, #efefec);

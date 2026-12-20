@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.12.0
+// @version      0.12.1
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -431,11 +431,13 @@
   // 只响应元素自身的 animationend,子元素动画冒泡不摘标记;不能用 once,冒泡事件会把监听器白白消耗掉
   const playAnim = (el, name) => {
     if (!el || !ANIM[name]) return;
+    el.style.setProperty("will-change", name === "fade" ? "opacity" : "opacity, translate, scale");
     el.setAttribute("data-wi-anim", name);
     el.addEventListener("animationend", function onEnd(e) {
       if (e.target !== el) return;
       el.removeEventListener("animationend", onEnd);
       el.removeAttribute("data-wi-anim");
+      el.style.removeProperty("will-change");
     });
   };
 
@@ -1602,59 +1604,65 @@
         });
         return;
       }
-      gmRequest(RELEASE_API_URL, { anonymous: true, timeout: 8000 })
-        .then((r) => {
-          const data = JSON.parse(r.responseText || "{}");
-          const tag = String(data.tag_name || "").replace(/^v/i, "").trim();
-          if (!/^\d+(?:\.\d+)+$/.test(tag)) return;
-          try { GM_setValue("ext_release_check_v1", { at: Date.now(), latest: tag }); } catch {}
-          if (el.isConnected) {
-            renderVersionFooter(el, {
-              isExtension: true,
-              latest: tag,
-              url: RELEASE_PAGE_URL,
-              mode: cmpVersion(tag, SCRIPT_VERSION) > 0 ? "old" : "latest",
-            });
-          }
-        })
-        .catch(() => {});
+      setTimeout(() => {
+        if (!el.isConnected) return;
+        gmRequest(RELEASE_API_URL, { anonymous: true, timeout: 8000 })
+          .then((r) => {
+            const data = JSON.parse(r.responseText || "{}");
+            const tag = String(data.tag_name || "").replace(/^v/i, "").trim();
+            if (!/^\d+(?:\.\d+)+$/.test(tag)) return;
+            try { GM_setValue("ext_release_check_v1", { at: Date.now(), latest: tag }); } catch {}
+            if (el.isConnected) {
+              renderVersionFooter(el, {
+                isExtension: true,
+                latest: tag,
+                url: RELEASE_PAGE_URL,
+                mode: cmpVersion(tag, SCRIPT_VERSION) > 0 ? "old" : "latest",
+              });
+            }
+          })
+          .catch(() => {});
+      }, 240);
       return;
     }
 
     el.replaceChildren(`Webbin v${SCRIPT_VERSION}`);
-    library?.info?.().then((info) => {
-      if (!info?.connected || !info?.endpoint) return;
-      const endpoint = String(info.endpoint).replace(/\/+$/, "");
-      const url = endpoint + "/userscript.user.js";
-      if (versionCache && versionCache.endpoint === endpoint && Date.now() - versionCache.at < 10 * 60 * 1000) {
-        if (el.isConnected) renderVersionFooter(el, versionCache);
-        return;
-      }
-      gmRequest(url, { anonymous: true, timeout: 8000 })
-        .then((r) => {
-          const m = (r.responseText || "").match(/@version\s+([0-9][0-9.]*)/);
-          if (!m) return;
-          versionCache = {
-            at: Date.now(),
-            endpoint,
-            url,
-            latest: m[1],
-            mode: cmpVersion(m[1], SCRIPT_VERSION) > 0 ? "old" : "latest",
-          };
+    setTimeout(() => {
+      if (!el.isConnected) return;
+      library?.info?.().then((info) => {
+        if (!info?.connected || !info?.endpoint) return;
+        const endpoint = String(info.endpoint).replace(/\/+$/, "");
+        const url = endpoint + "/userscript.user.js";
+        if (versionCache && versionCache.endpoint === endpoint && Date.now() - versionCache.at < 10 * 60 * 1000) {
           if (el.isConnected) renderVersionFooter(el, versionCache);
-        })
-        .catch(() => {});
-    }).catch(() => {});
+          return;
+        }
+        gmRequest(url, { anonymous: true, timeout: 8000 })
+          .then((r) => {
+            const m = (r.responseText || "").match(/@version\s+([0-9][0-9.]*)/);
+            if (!m) return;
+            versionCache = {
+              at: Date.now(),
+              endpoint,
+              url,
+              latest: m[1],
+              mode: cmpVersion(m[1], SCRIPT_VERSION) > 0 ? "old" : "latest",
+            };
+            if (el.isConnected) renderVersionFooter(el, versionCache);
+          })
+          .catch(() => {});
+      }).catch(() => {});
+    }, 240);
   }
 
   function togglePanel() {
     if (panelEl) { closePanel(); return; }
     initializePanel();
-    library?.resume?.();
     panelEl = buildPanel();
-    uiRoot().append(panelEl);
-    applyPanelPos(panelEl);
     switchTab("save");
+    uiRoot().append(panelEl);
+    // 避开首帧进场动画（180ms），等面板稳态后再触发后台续传，防止与首帧合成争抢主线程
+    setTimeout(() => { if (panelEl) library?.resume?.(); }, 220);
   }
 
   function closePanel() {
@@ -1684,10 +1692,10 @@
     for (const child of node.children || []) disposeGroupListeners(child);
   }
 
-  // 滚动条样式:只作用于面板内部([data-wi-ui] 后代),不污染宿主页面;webkit 系与 Firefox 各一份
+  // 滚动条样式:扩展端已随初始 local.css 预加载(避免首帧动态插样式表触发整树重算);油猴端注入一次到 document.head
   function injectScrollbarStyle() {
-    const styles = localMode?.root || document;
-    if (styles.getElementById("webbin-scrollbar-style")) return;
+    if (localMode) return;
+    if (document.getElementById("webbin-scrollbar-style")) return;
     const st = document.createElement("style");
     st.id = "webbin-scrollbar-style";
     st.textContent =
@@ -1696,11 +1704,7 @@
       "[data-wi-ui] ::-webkit-scrollbar-thumb { background: " + C.border + "; border-radius: 4px; }" +
       "[data-wi-ui] ::-webkit-scrollbar-thumb:hover { background: " + C.sub + "; }" +
       "[data-wi-ui] ::-webkit-scrollbar-track, [data-wi-ui] ::-webkit-scrollbar-corner { background: transparent; }";
-    if (localMode) {
-      GM_addStyle(st.textContent);
-      st.textContent = "";
-      localMode.root.append(st);
-    } else document.head.append(st);
+    document.head.append(st);
   }
 
   function panelSize(panel) {
@@ -1837,6 +1841,7 @@
       "font-family": "system-ui,-apple-system,'Segoe UI',Roboto,sans-serif",
       "box-shadow": C.panelShadow,
       "overscroll-behavior": "contain",
+      contain: "layout style",
       transition: "opacity .18s ease, transform .18s ease",
     }, header, body, footer);
     playAnim(panel, "pop");
