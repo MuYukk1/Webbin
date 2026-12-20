@@ -36,7 +36,6 @@ async function run(request, signal, settingsPage) {
   if (request.type === "backup") return library.backup(request.volume);
   if (request.type === "restore") return write(() => library.restore(request.backup), signal);
   if (request.type === "library") {
-    if (request.name === "configure" && !settingsPage) throw new Error("请在扩展设置页配置 Worker。");
     return library.action(request.name, request.payload);
   }
   if (request.type === "mcp-cloud-creds") {
@@ -61,7 +60,6 @@ async function run(request, signal, settingsPage) {
     throw new Error("不支持的本地接口。");
   }
   if (url.pathname === "/api/settings" && method === "POST") {
-    if (!settingsPage) throw new Error("请在扩展设置页保存 AI 配置。");
     if (request.body?.api_base) webUrl(request.body.api_base);
   }
   const isCollectionRoute = /^\/api\/(?:save|items|item\/[a-f0-9]+|groups|group\/assign|kb\/metadata)$/.test(url.pathname);

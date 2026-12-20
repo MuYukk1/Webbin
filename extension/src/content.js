@@ -13,6 +13,10 @@ export async function mountLocalUi(run) {
   const appearance = new CSSStyleSheet();
   appearance.replaceSync(panelCss);
   root.adoptedStyleSheets = [appearance];
+  // 阻止面板内输入的键盘/剪贴板事件冒泡到宿主网页（保护 Token / API Key / 配对码）
+  for (const evt of ["keydown", "keyup", "keypress", "input", "paste"]) {
+    root.addEventListener(evt, (e) => e.stopPropagation());
+  }
   document.documentElement.append(host);
   const commands = new Map();
 
@@ -28,6 +32,12 @@ export async function mountLocalUi(run) {
     if (sender.id === chrome.runtime.id && message?.type === "webbin-local/open") commands.get("打开收集箱")?.();
   });
 
+  async function mcpCall(message) {
+    const reply = await chrome.runtime.sendMessage(message);
+    if (reply?.error) throw new Error(reply.error);
+    return reply;
+  }
+
   run({
     Readability,
     WEBBIN_LOCAL: {
@@ -35,8 +45,13 @@ export async function mountLocalUi(run) {
       resume: () => localRequest({ type: "resume" }).catch(() => {}),
       info: () => localRequest({ type: "info" }),
       action(name, payload) {
-        if (name === "configure") return this.openSettings("cloud");
+        if (name === "configure" && (!payload?.endpoint || !payload?.token)) return this.openSettings("cloud");
         return localRequest({ type: "library", name, payload });
+      },
+      mcp: {
+        status: () => mcpCall({ type: "webbin-local/mcp-status" }),
+        save: (config) => mcpCall({ type: "webbin-local/mcp-save", config }),
+        revoke: () => mcpCall({ type: "webbin-local/mcp-revoke" }),
       },
       backupPlan: () => localRequest({ type: "backup-plan" }),
       backup: (volume) => localRequest({ type: "backup", volume }),

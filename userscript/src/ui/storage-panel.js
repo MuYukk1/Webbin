@@ -105,7 +105,7 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
   const doc = globalThis.document;
   if (!doc || typeof doc.createElement !== "function") throw new TypeError("createStoragePanel 需要浏览器 DOM 环境");
   const isExtension = extension === true;
-  const useInlineConfig = inlineConfig === true && !isExtension;
+  const useInlineConfig = inlineConfig === true;
 
   let info = null;
   let loadError = "";
@@ -373,7 +373,8 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
       } catch {
         target = null;
       }
-      if (!target || target.protocol !== "https:" || target.username || target.password || target.pathname !== "/" || target.search || target.hash) {
+      const isLoopback = target && ["localhost", "127.0.0.1", "[::1]"].includes(target.hostname);
+      if (!target || (target.protocol !== "https:" && !(isLoopback && target.protocol === "http:")) || target.username || target.password || target.pathname !== "/" || target.search || target.hash) {
         notice = { text: "请输入有效的 HTTPS Worker 根地址（不要带路径或查询参数）", isError: true };
         render();
         return;
@@ -426,8 +427,9 @@ export function createStoragePanel({ getInfo, action, extension, inlineConfig, m
     if (useInlineConfig) {
       const { formGrid, submit } = inlineConfigForm(v);
       if (v.connected) {
-        lines.push(el("p", { class: "wi-sp-hint" },
-          "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
+        lines.push(el("p", { class: "wi-sp-hint" }, isExtension
+          ? "新收藏自动归入当前账号并多端同步；扩展可在后台继续同步。"
+          : "新收藏自动归入当前账号并多端同步；关闭网页会暂停队列，重开面板自动恢复。"));
       }
       actions.className = "wi-local-actions wi-sp-upload-actions";
       actions.append(button(v.connected ? "保存并连接" : "连接 Cloudflare", submit, {

@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.11.1
+// @version      0.11.2
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -3471,15 +3471,16 @@
   // ---- Tab: 设置 ----
 
   function buildCloudAiSection(onConnectedRef) {
-    const meta = h("span", {}, "云端配置");
+    const isExtAi = Boolean(localMode);
+    const meta = h("span", {}, isExtAi ? "未配置" : "云端配置");
     meta.className = "wi-sp-meta";
     const summaryEl = h("summary", {}, h("span", {}, "AI 模型"), meta);
     const bodyEl = h("div");
-    bodyEl.className = "wi-sp-card";
+    bodyEl.className = "wi-sp-body";
     const details = h("details", {}, summaryEl, bodyEl);
 
     let mounted = false;
-    let connected = false;
+    let connected = isExtAi;
 
     const field = (labelText, input) =>
       h("div", { "min-width": "0" },
@@ -3551,7 +3552,8 @@
         })
         .catch((e) => { if (!silentFail) toast(e.message, true); throw e; });
 
-    const saveCfg = mkBtn("保存 LLM 配置到云端", undefined, true, () => {
+    const saveLabel = isExtAi ? "保存 AI 配置" : "保存 LLM 配置到云端";
+    const saveCfg = mkBtn(saveLabel, undefined, true, () => {
       saveCfg.disabled = true;
       saveCfg.textContent = "保存中…";
       gmFetch("POST", "/api/settings", {
@@ -3565,7 +3567,7 @@
           const next = { api_base: apiBaseInput.value.trim(), model: modelInput.value.trim(), api_key_masked: s.api_key_masked || "" };
           cacheSettings(next);
           if (next.model) meta.textContent = next.model;
-          toast("LLM 配置已保存 ✓");
+          toast("AI 配置已保存 ✓");
           return doRefreshModels(true)
             .then((n) => toast(`模型列表已更新(${n} 个) ✓`))
             .catch(() => toast("模型列表拉取失败，可手动刷新", true));
@@ -3573,7 +3575,7 @@
         .catch((e) => toast(e.message, true))
         .finally(() => {
           saveCfg.disabled = false;
-          saveCfg.textContent = "保存 LLM 配置到云端";
+          saveCfg.textContent = saveLabel;
         });
     });
 
@@ -3589,7 +3591,7 @@
         });
     });
 
-    const loadCfg = mkBtn("读取云端配置", () => {
+    const loadCfg = !isExtAi && mkBtn("读取云端配置", () => {
       loadCfg.disabled = true;
       loadCfg.textContent = "读取中…";
       gmFetch("GET", "/api/settings")
@@ -3611,7 +3613,7 @@
     function renderBody() {
       bodyEl.replaceChildren();
       if (!connected) {
-        const note = h("p", {}, "在上方「存储与同步」连接 Cloudflare 账号后，可配置云端 AI 模型，用于总结与知识库对话。");
+        const note = h("p", {}, "在上方「存储与同步」连接 Cloudflare 后，可配置云端 AI 模型，用于总结与知识库对话。");
         note.className = "wi-sp-note";
         bodyEl.append(note);
         meta.textContent = "需连接云端";
@@ -3621,9 +3623,12 @@
       grid1.className = "wi-ai-grid";
       const grid2 = h("div", { "margin-top": "10px" }, field("模型列表选择", modelSelect), field("或手动输入模型名", modelInput));
       grid2.className = "wi-ai-grid";
-      const desc = h("p", { "margin-bottom": "10px" }, "OpenAI 兼容接口 · 密钥安全存放于你的 Cloudflare Worker KV，前端仅回显掩码。");
+      const desc = h("p", { "margin-bottom": "10px" }, isExtAi
+        ? "OpenAI 兼容接口 · 密钥仅保存在此浏览器的扩展数据中，前端仅回显掩码。"
+        : "OpenAI 兼容接口 · 密钥安全存放于你的 Cloudflare Worker KV，前端仅回显掩码。");
       desc.className = "wi-sp-note";
-      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" }, saveCfg, refreshModels, loadCfg);
+      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "12px" },
+        ...[saveCfg, refreshModels, loadCfg].filter(Boolean));
       bodyEl.append(desc, grid1, grid2, actions);
       const sCache = GM_getValue("settings_cache", null);
       if (sCache) applySettings(sCache);
@@ -3633,6 +3638,7 @@
     }
 
     function updateConnected(isConn) {
+      if (isExtAi) return;
       connected = Boolean(isConn);
       if (!connected) {
         meta.textContent = "需连接云端";
@@ -3643,6 +3649,12 @@
       if (mounted) renderBody();
     }
 
+    if (isExtAi) {
+      const sCache = GM_getValue("settings_cache", null);
+      if (sCache?.model) meta.textContent = sCache.model;
+      gmFetch("GET", "/api/settings").then((s) => { if (s?.model) meta.textContent = s.model; }).catch(() => {});
+    }
+
     details.addEventListener("toggle", () => {
       if (!details.open) return;
       mounted = true;
@@ -3650,6 +3662,197 @@
     });
     if (onConnectedRef) onConnectedRef(updateConnected);
     return { element: details, updateConnected };
+  }
+
+  function buildMcpSection() {
+    const mcp = localMode?.mcp;
+    if (!mcp) return null;
+    const meta = h("span", {}, "未开启");
+    meta.className = "wi-sp-meta";
+    const summaryEl = h("summary", {}, h("span", {}, "桌面 MCP 桥接"), meta);
+    const bodyEl = h("div");
+    bodyEl.className = "wi-sp-body";
+    const details = h("details", {}, summaryEl, bodyEl);
+
+    let mounted = false;
+    let busy = false;
+    let lastStatus = null;
+
+    const enabledCb = document.createElement("input");
+    enabledCb.type = "checkbox";
+    const fallbackCb = document.createElement("input");
+    fallbackCb.type = "checkbox";
+
+    const portInput = document.createElement("input");
+    portInput.type = "number";
+    portInput.min = "1024";
+    portInput.max = "65535";
+    portInput.value = "21891";
+    portInput.className = "wi-sp-input";
+    portInput.setAttribute("aria-label", "本机端口");
+
+    const tokenInput = document.createElement("input");
+    tokenInput.type = "password";
+    tokenInput.className = "wi-sp-input wi-sp-pwd";
+    tokenInput.setAttribute("autocomplete", "new-password");
+    tokenInput.placeholder = "运行 --pair 获取";
+    tokenInput.setAttribute("aria-label", "本机配对码");
+
+    const eyeBtn = h("button", {}, "显示");
+    eyeBtn.type = "button";
+    eyeBtn.className = "wi-sp-eye";
+    eyeBtn.addEventListener("click", () => {
+      const show = tokenInput.type === "password";
+      tokenInput.type = show ? "text" : "password";
+      eyeBtn.textContent = show ? "隐藏" : "显示";
+    });
+
+    const statusLine = h("p", { "margin-top": "8px" });
+    statusLine.className = "wi-sp-status";
+    statusLine.setAttribute("role", "status");
+
+    function paintStatus(s) {
+      if (!s) return;
+      lastStatus = s;
+      const pillMap = {
+        disabled: "未开启",
+        connecting: "连接中…",
+        connected: "已连接",
+        auth_error: "配对无效",
+        pending_revoke: "待清除",
+        disconnected: s.pendingClearCloud ? "待清云端" : "等待启动",
+      };
+      meta.textContent = pillMap[s.state] || "未开启";
+      if (!mounted) return;
+      enabledCb.checked = s.enabled === true;
+      portInput.value = String(s.port || 21891);
+      fallbackCb.checked = s.cloudFallback === true;
+      tokenInput.placeholder = s.hasPairToken ? "已保存配对码（更换时重新粘贴）" : "运行 --pair 获取";
+      const textMap = {
+        disabled: "未开启",
+        connecting: "正在连接本机 MCP 服务…",
+        connected: `已连接 127.0.0.1:${s.port}`,
+        auth_error: s.error || "配对码无效",
+        pending_revoke: s.error || "扩展已停用，但本机 MCP 未运行，尚未确认清除云端凭据。可运行 node integrations/mcp/server.mjs --clear-cloud 立即清除。",
+        disconnected: s.pendingClearCloud
+          ? "已关闭云端兜底（等待本机 MCP 上线后自动清除，不影响本地配对）。"
+          : (s.error || "等待本机 MCP 服务启动…"),
+      };
+      const isErr = s.state === "auth_error" || s.state === "pending_revoke";
+      statusLine.textContent = textMap[s.state] || "未开启";
+      statusLine.className = "wi-sp-status" + (isErr ? " wi-sp-error" : "");
+      statusLine.setAttribute("role", isErr ? "alert" : "status");
+    }
+
+    async function refreshStatus() {
+      try {
+        const reply = await mcp.status();
+        paintStatus(reply?.status);
+      } catch (err) {
+        if (mounted) {
+          statusLine.textContent = String(err?.message || err);
+          statusLine.className = "wi-sp-status wi-sp-error";
+          statusLine.setAttribute("role", "alert");
+        }
+      }
+    }
+
+    const saveBtn = mkBtn("保存并连接", undefined, true, async () => {
+      if (busy) return;
+      busy = true;
+      saveBtn.disabled = revokeBtn.disabled = true;
+      statusLine.textContent = "正在保存…";
+      statusLine.className = "wi-sp-status";
+      try {
+        const reply = await mcp.save({
+          enabled: enabledCb.checked,
+          port: Number(portInput.value) || 21891,
+          pairToken: tokenInput.value.trim(),
+          cloudFallback: fallbackCb.checked,
+        });
+        tokenInput.value = "";
+        paintStatus(reply?.status);
+        setTimeout(() => refreshStatus(), 800);
+      } catch (err) {
+        statusLine.textContent = String(err?.message || err);
+        statusLine.className = "wi-sp-status wi-sp-error";
+        statusLine.setAttribute("role", "alert");
+      } finally {
+        busy = false;
+        saveBtn.disabled = revokeBtn.disabled = false;
+      }
+    });
+
+    const revokeBtn = mkBtn("撤销授权", C.danger, false, async () => {
+      if (busy) return;
+      busy = true;
+      saveBtn.disabled = revokeBtn.disabled = true;
+      try {
+        const reply = await mcp.revoke();
+        tokenInput.value = "";
+        paintStatus(reply?.status);
+        if (reply?.confirmed !== false) {
+          statusLine.textContent = "已断开并确认清除本机 MCP 授权。";
+          statusLine.className = "wi-sp-status";
+          statusLine.setAttribute("role", "status");
+        }
+      } catch (err) {
+        statusLine.textContent = String(err?.message || err);
+        statusLine.className = "wi-sp-status wi-sp-error";
+        statusLine.setAttribute("role", "alert");
+      } finally {
+        busy = false;
+        saveBtn.disabled = revokeBtn.disabled = false;
+      }
+    });
+    revokeBtn.className = (revokeBtn.className ? revokeBtn.className + " " : "") + "wi-local-danger";
+
+    const refreshBtn = mkBtn("刷新状态", () => refreshStatus());
+
+    function renderBody() {
+      bodyEl.replaceChildren();
+      const desc = h("p", {}, "允许本机 AI 助手检索收藏或借浏览器登录态抓取网页与 B 站内容。凭据仅留在你本机，多 Agent 共用同一配对码。");
+      desc.className = "wi-sp-note";
+
+      const enableLabel = h("label", {}, enabledCb, h("span", {}, "开启桌面 MCP 桥接"));
+      enableLabel.className = "wi-mcp-toggle";
+
+      const portField = h("div", {}, h("span", {}, "本机端口"), portInput);
+      portField.className = "wi-sp-field";
+      portField.firstChild.className = "wi-sp-field-label";
+
+      const pwdWrap = h("div", {}, tokenInput, eyeBtn);
+      pwdWrap.className = "wi-sp-pwd-wrap";
+      const tokenField = h("div", {}, h("span", {}, "本机配对码"), pwdWrap);
+      tokenField.className = "wi-sp-field";
+      tokenField.firstChild.className = "wi-sp-field-label";
+
+      const grid = h("div", {}, portField, tokenField);
+      grid.className = "wi-mcp-grid";
+
+      const fbLabel = h("label", {}, fallbackCb, h("span", {}, "允许关闭浏览器后由本机 MCP 只读查询云端收藏"));
+      fbLabel.className = "wi-mcp-toggle";
+
+      const cmdCode = h("code", {}, "node integrations/mcp/server.mjs --pair");
+      cmdCode.className = "wi-mcp-code";
+      const guide = h("p", { "margin-top": "6px" }, "终端运行 ", cmdCode, " 获取配对码；取消勾选云端兜底或撤销授权即清除本机云端凭据。");
+      guide.className = "wi-sp-note";
+
+      const actions = h("div", { display: "flex", gap: "8px", "flex-wrap": "wrap", "margin-top": "10px" },
+        saveBtn, revokeBtn, refreshBtn);
+
+      bodyEl.append(desc, enableLabel, grid, fbLabel, guide, actions, statusLine);
+      if (lastStatus) paintStatus(lastStatus);
+      refreshStatus();
+    }
+
+    details.addEventListener("toggle", () => {
+      if (!details.open) return;
+      mounted = true;
+      renderBody();
+    });
+    refreshStatus();
+    return details;
   }
 
   function buildLocalSettings(body, positions) {
@@ -3679,7 +3882,6 @@
     }, "正在导出…"));
     const importButton = mkBtn("从备份导入", () => file.click());
     exportButton.className = (exportButton.className ? exportButton.className + " " : "") + "wi-local-primary";
-    const aiButton = localMode && mkBtn("打开 AI 设置", () => localMode.openSettings().catch((error) => toast(error.message, true)));
 
     async function handleBackup(action, pending) {
       exportButton.disabled = importButton.disabled = true;
@@ -3712,7 +3914,8 @@
     const heading = h("div", {}, h("h2", {}, "收集箱设置"), badge);
     heading.className = "wi-local-heading";
     const groups = h("details", {}, h("summary", {}, "分组管理"), renderGroupManager(null, { compact: true }));
-    const cloudAi = localMode ? null : buildCloudAiSection();
+    const cloudAi = buildCloudAiSection();
+    const mcpSection = buildMcpSection();
     const updateConnState = (info) => {
       const isConn = info?.connected === true;
       badge.textContent = isConn ? "已连云端" : "仅本机";
@@ -3720,7 +3923,7 @@
     };
     const sync = getRuntime().createStoragePanel({
       extension: !!localMode,
-      inlineConfig: !localMode,
+      inlineConfig: true,
       getInfo: async () => {
         const info = await library.info();
         updateConnState(info);
@@ -3734,7 +3937,8 @@
     });
     const surface = h("div", {},
       sync.element,
-      ...(localMode ? [row("AI 模型", "用于总结和对话，可随时配置。", aiButton)] : [cloudAi.element]),
+      ...(mcpSection ? [mcpSection] : []),
+      cloudAi.element,
       row("本地资料", "备份收藏和分组，导入时保留已有资料。", backupActions),
       file, status,
       row("面板位置", "选择收集箱打开的位置。", positions),

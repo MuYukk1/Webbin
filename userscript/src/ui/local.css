@@ -166,7 +166,7 @@
   font-weight: 600;
 }
 
-[data-wi-ui] .wi-local-row .wi-local-danger {
+[data-wi-ui] .wi-local-danger {
   background: var(--local-danger-soft) !important;
   color: var(--local-danger) !important;
   border-color: transparent !important;
@@ -311,6 +311,10 @@
   color: var(--local-muted);
 }
 
+[data-wi-ui] .wi-sp-body > .wi-sp-note:first-child {
+  margin-top: 0;
+}
+
 [data-wi-ui] .wi-sp-upload-meta {
   margin-top: 6px;
   display: flex;
@@ -421,6 +425,47 @@
   gap: 10px;
 }
 
+[data-wi-ui] .wi-mcp-grid {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 8px;
+}
+
+[data-wi-ui] .wi-mcp-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--local-text);
+  cursor: pointer;
+  margin-top: 8px;
+}
+
+[data-wi-ui] .wi-mcp-toggle:first-child {
+  margin-top: 0;
+}
+
+[data-wi-ui] .wi-mcp-toggle input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--local-primary-bg);
+  cursor: pointer;
+  flex: none;
+}
+
+[data-wi-ui] .wi-mcp-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--local-elevated);
+  border: 1px solid var(--local-line);
+  color: var(--local-text);
+}
+
 [data-wi-ui] .wi-sp-config-form {
   width: 100%;
   margin-top: 8px;
@@ -497,7 +542,8 @@
 }
 
 @media (max-width: 480px) {
-  [data-wi-ui] .wi-ai-grid {
+  [data-wi-ui] .wi-ai-grid,
+  [data-wi-ui] .wi-mcp-grid {
     grid-template-columns: 1fr;
   }
 }

@@ -169,9 +169,10 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
 
-  // Settings page -> Background MCP management
+  // Settings page or extension content-script panel -> Background MCP management
   const fromSettings = sender.url?.split("#")[0] === chrome.runtime.getURL("settings.html");
-  if (fromSettings && ["webbin-local/mcp-status", "webbin-local/mcp-save", "webbin-local/mcp-revoke"].includes(message?.type)) {
+  const fromExtensionUi = fromSettings || Boolean(sender.tab);
+  if (fromExtensionUi && ["webbin-local/mcp-status", "webbin-local/mcp-save", "webbin-local/mcp-revoke"].includes(message?.type)) {
     handleSettingsMcp(message).then(respond, (error) => respond({ error: error.message }));
     return true;
   }
