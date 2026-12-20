@@ -84,11 +84,10 @@ jobs:
         with:
           node-version-file: .node-version
 
-      - name: 校验油猴脚本并运行全部主仓与 MCP 测试
+      - name: 校验油猴脚本并运行主仓测试
         run: |
           npm ci --no-audit --no-fund
           npm run build
-          node --test integrations/mcp/test/mcp-bridge.test.mjs
 
       - name: 测试并打包浏览器扩展
         working-directory: extension
@@ -96,6 +95,9 @@ jobs:
           npm ci --no-audit --no-fund
           npm test
           npm run build
+
+      - name: 运行 MCP 专项集成测试
+        run: node --test integrations/mcp/test/mcp-bridge.test.mjs
 
       - name: 创建 GitHub Release 并上传产物
         if: needs.check.outputs.should_release_gh == 'true'
