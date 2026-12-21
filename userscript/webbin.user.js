@@ -3,7 +3,7 @@
 // @name:en      Webbin Saver
 // @description  Webbin 收藏网页正文、B 站字幕与评论，支持批量保存、本地资料和可选的 Cloudflare 上传。
 // @namespace    https://github.com/local/webbin
-// @version      0.12.1
+// @version      0.12.2
 // @updateURL    https://raw.githubusercontent.com/MuYukk1/Webbin/main/userscript/webbin.user.js
 // @author       you
 // @match        *://*/*
@@ -2868,7 +2868,7 @@
   const REDUCE_TRANSPARENCY = matchMedia("(prefers-reduced-transparency: reduce)").matches;
   if (typeof GM_addStyle === "function" && !REDUCE_MOTION) {
     GM_addStyle(`
-@keyframes wi-pop { from { opacity: 0; translate: 0px 8px; scale: .97 } to { opacity: 1; translate: 0px 0px; scale: 1 } }
+@keyframes wi-pop { from { opacity: 0; transform: translate3d(0, 8px, 0) scale(.97) } to { opacity: 1; transform: translate3d(0, 0, 0) scale(1) } }
 @keyframes wi-fade { from { opacity: 0 } to { opacity: 1 } }
 @keyframes wi-slide { from { opacity: 0; translate: 0px -6px } to { opacity: 1; translate: 0px 0px } }
 @keyframes wi-slide-up { from { opacity: 0; translate: 0px 6px; scale: .98 } to { opacity: 1; translate: 0px 0px; scale: 1 } }
@@ -2955,9 +2955,14 @@
 [data-wi-ui] :is(button, input, select, textarea, a, summary, [tabindex]):focus-visible { outline: 2px solid ${C.accent}; outline-offset: 3px; }
 [data-wi-ui] button:disabled { opacity: .45; cursor: not-allowed !important; }
 [data-wi-ui] .wi-btn, [data-wi-ui] .wi-card, [data-wi-ui] .wi-seg-btn { translate: 0px 0px; scale: 1; rotate: 0deg; transition: translate .16s ease, scale .16s ease, background .16s ease, box-shadow .16s ease, border-color .16s ease; }
+[data-wi-ui].wi-float-btn { transition: transform .15s ease, box-shadow .15s ease; }
 @media (hover: hover) {
+  [data-wi-ui].wi-float-btn:hover { transform: scale(1.08); box-shadow: 0 4px 16px rgba(0,0,0,0.35) !important; }
   [data-wi-ui] .wi-btn:not(:disabled):hover { translate: 0px -1px; }
   [data-wi-ui] .wi-card:hover { translate: 0px -2px; box-shadow: ${C.cardShadowHover} !important; border-color: ${C.borderStrong} !important; }
+}
+@media (pointer: coarse) {
+  [data-wi-ui].wi-float-btn::before { content: ""; position: absolute; inset: -10px; border-radius: 50%; }
 }
 [data-wi-ui] .wi-btn:not(:disabled):active, [data-wi-ui] .wi-seg-btn:active { scale: .96; }
 [data-wi-ui] .wi-check {
@@ -2984,7 +2989,7 @@
 [data-wi-ui] .wi-list-grid { grid-auto-flow: row dense; }
 @supports (background: linear-gradient(in oklab, white, black)) { [data-wi-ui] { --wi-oklab: in oklab; } }
 @media (max-width: 420px) { [data-wi-ui] .wi-list-grid { grid-template-columns: minmax(0, 1fr) !important; } }
-@media (prefers-reduced-motion: reduce) { [data-wi-ui] *, [data-wi-ui] *::after { animation: none !important; transition: none !important; translate: none !important; scale: none !important; } }
+@media (prefers-reduced-motion: reduce) { [data-wi-ui].wi-float-btn, [data-wi-ui] *, [data-wi-ui] *::after { animation: none !important; transition: none !important; translate: none !important; scale: none !important; transform: none !important; } }
 `);
 
   const ANIM = REDUCE_MOTION
@@ -2995,7 +3000,7 @@
   // 只响应元素自身的 animationend,子元素动画冒泡不摘标记;不能用 once,冒泡事件会把监听器白白消耗掉
   const playAnim = (el, name) => {
     if (!el || !ANIM[name]) return;
-    el.style.setProperty("will-change", name === "fade" ? "opacity" : "opacity, translate, scale");
+    el.style.setProperty("will-change", name === "fade" ? "opacity" : name === "pop" || name === "grow" ? "opacity, transform" : "opacity, translate, scale");
     el.setAttribute("data-wi-anim", name);
     el.addEventListener("animationend", function onEnd(e) {
       if (e.target !== el) return;
@@ -3082,7 +3087,29 @@
     for (const listener of saveGroupListeners) listener();
   }
 
-  function makeGroupSelect(onChange) {
+  // 等面板入场动画真正结束后再执行低优先级后台任务(配超时兜底与空闲调度)
+  function afterPanelEnter(panel, fn) {
+    let done = false;
+    let fallbackTimer = null;
+    const onEnd = (e) => { if (e.target === panel) run(); };
+    const run = () => {
+      if (done) return;
+      done = true;
+      if (fallbackTimer) { clearTimeout(fallbackTimer); fallbackTimer = null; }
+      panel?.removeEventListener?.("animationend", onEnd);
+      const exec = () => { if (panelEl && (!panel || panel.isConnected)) fn(); };
+      if (typeof requestIdleCallback === "function") requestIdleCallback(exec, { timeout: 250 });
+      else exec();
+    };
+    if (!panel || !ANIM.pop || !panel.getAttribute?.("data-wi-anim")) {
+      fallbackTimer = setTimeout(run, 0);
+      return;
+    }
+    panel.addEventListener("animationend", onEnd);
+    fallbackTimer = setTimeout(run, 420);
+  }
+
+  function makeGroupSelect(onChange, opts = {}) {
     const select = h("select", {
       "min-width": "104px", "max-width": "180px", padding: "5px 26px 5px 12px", "border-radius": "9999px",
       border: `1px solid ${C.borderStrong}`, background: C.surface, color: C.text, "font-size": "12px",
@@ -3099,9 +3126,20 @@
       onChange && onChange(select.value);
     });
     saveGroupListeners.add(render);
+    select._bindGroupListener = () => { saveGroupListeners.add(render); render(); };
     select._disposeGroupListener = () => saveGroupListeners.delete(render);
     render();
-    loadGroups().catch(() => {});
+    if (opts.deferLoad && !groupsLoaded) {
+      const trigger = () => {
+        select.removeEventListener("pointerdown", trigger);
+        select.removeEventListener("focus", trigger);
+        loadGroups().catch(() => {});
+      };
+      select.addEventListener("pointerdown", trigger);
+      select.addEventListener("focus", trigger);
+    } else {
+      loadGroups().catch(() => {});
+    }
     return select;
   }
 
@@ -4063,6 +4101,137 @@
     });
   }
 
+  let renderWarmed = false;
+  let warmCancel = null;
+  function cancelRenderWarmup() {
+    if (warmCancel) { warmCancel(); warmCancel = null; }
+  }
+  // 页面平稳空闲后一次性预热 DirectWrite 字体缓存与 Skia/Viz 合成管线(3 帧后即刻移除,零常驻节点/零视觉影响)
+  function scheduleRenderWarmup() {
+    if (renderWarmed || panelEl || typeof requestAnimationFrame !== "function" || typeof performance === "undefined") return;
+    let cancelled = false;
+    let idleId = 0, timerId = 0, raf1 = 0, raf2 = 0, raf3 = 0, probe = null;
+    let visHandler = null;
+    const cleanup = () => {
+      cancelled = true;
+      if (visHandler) { document.removeEventListener?.("visibilitychange", visHandler); visHandler = null; }
+      if (idleId && typeof cancelIdleCallback === "function") cancelIdleCallback(idleId);
+      if (timerId) clearTimeout(timerId);
+      if (raf1 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf1);
+      if (raf2 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf2);
+      if (raf3 && typeof cancelAnimationFrame === "function") cancelAnimationFrame(raf3);
+      if (probe) { probe.remove(); probe = null; }
+    };
+    warmCancel = cleanup;
+    const run = () => {
+      if (cancelled || renderWarmed || panelEl) return;
+      if (document.visibilityState === "hidden") return;
+      renderWarmed = true;
+      const warmSel = h("select", { "font-size": "12px" }, h("option", { value: "default" }, "默认"));
+      warmSel.className = "wi-select-pill";
+      const warmWell = h("div", { "border-radius": "12px", padding: "6px" },
+        h("input", { value: "标题", "font-size": "14px" }),
+        warmSel,
+        h("button", { "font-size": "12px", "box-shadow": C.pillShadow }, "保存到收集箱"),
+      );
+      warmWell.className = "wi-well";
+      probe = h("div", {
+        position: "fixed", inset: "0", "z-index": "2147483645",
+        opacity: "0.004", "pointer-events": "none", "user-select": "none",
+        "will-change": "opacity",
+        background: REDUCE_TRANSPARENCY ? "rgba(0,0,0,0.5)" : (DARK ? "rgba(0,0,0,0.4)" : "rgba(15,16,18,0.24)"),
+        "backdrop-filter": REDUCE_TRANSPARENCY ? "" : "blur(3px)",
+        display: "flex", "align-items": "center", "justify-content": "center",
+      },
+        h("div", {
+          width: "min(94vw, 540px)", height: "min(84vh, 640px)",
+          background: C.bg, color: C.text, "border-radius": "22px",
+          border: "1px solid " + C.borderStrong, "box-shadow": C.panelShadow,
+          "will-change": "opacity, transform",
+          transform: "translate3d(0, 0, 0) scale(1)",
+          "font-family": "system-ui,-apple-system,'Segoe UI',Roboto,sans-serif",
+          "font-size": "13px", "line-height": "1.55", padding: "14px", overflow: "hidden",
+        },
+          h("div", { "font-weight": "700", "font-size": "14.5px" }, "Webbin"),
+          h("div", { "font-weight": "500", "font-size": "12px" }, "当前页已保存对话设置保存到分组提取正文预览保存到收集箱"),
+          h("div", { "font-weight": "600", "font-size": "13px" }, "📄📺📚批量保存多个网址展开▾"),
+          h("div", { "font-size": "11.5px" }, "支持混排普通网页短链与自动并发去重弹出位置屏幕居中"),
+          h("div", { "font-size": "11px" }, "自动提取网页正文保存到此浏览器"),
+          warmWell,
+        ),
+      );
+      probe.setAttribute("aria-hidden", "true");
+      probe.setAttribute("data-wi-ui", "1");
+      uiRoot().append(probe);
+      raf1 = requestAnimationFrame(() => {
+        if (cancelled) return;
+        raf2 = requestAnimationFrame(() => {
+          if (cancelled) return;
+          raf3 = requestAnimationFrame(() => {
+            if (cancelled) return;
+            if (probe) { probe.remove(); probe = null; }
+            if (warmCancel === cleanup) warmCancel = null;
+          });
+        });
+      });
+    };
+    const enqueue = () => {
+      if (cancelled || renderWarmed || panelEl) return;
+      if (typeof requestIdleCallback === "function") {
+        idleId = requestIdleCallback(run, { timeout: 600 });
+      } else {
+        timerId = setTimeout(run, 120);
+        if (timerId && typeof timerId.unref === "function") timerId.unref();
+      }
+    };
+    if (document.visibilityState === "hidden") {
+      visHandler = () => {
+        if (document.visibilityState === "hidden") return;
+        document.removeEventListener?.("visibilitychange", visHandler);
+        visHandler = null;
+        enqueue();
+      };
+      document.addEventListener?.("visibilitychange", visHandler);
+      return;
+    }
+    enqueue();
+  }
+
+  // 悬浮球平稳入场:等页面出现连续 2 个短帧(<40ms)后再播放 pop 动画,避开 B 站启动期主线程尖峰(最长等待 650ms)
+  function revealButtonWhenCalm(btn) {
+    if (!ANIM.pop || typeof requestAnimationFrame !== "function" || typeof performance === "undefined") {
+      playAnim(btn, "pop");
+      return;
+    }
+    let revealed = false;
+    let lastTs = 0;
+    let smoothFrames = 0;
+    let syncCheck = true;
+    const show = () => {
+      if (revealed) return;
+      revealed = true;
+      if (maxTimer) { clearTimeout(maxTimer); maxTimer = null; }
+      btn.style.removeProperty("opacity");
+      playAnim(btn, "pop");
+      scheduleRenderWarmup();
+    };
+    let maxTimer = setTimeout(show, 650);
+    if (maxTimer && typeof maxTimer.unref === "function") maxTimer.unref();
+    const step = (ts) => {
+      if (revealed) return;
+      if (syncCheck || !btn.isConnected) { show(); return; }
+      const now = Number.isFinite(ts) && ts > 0 ? ts : performance.now();
+      if (lastTs > 0 && now - lastTs < 40) smoothFrames++;
+      else if (lastTs > 0) smoothFrames = 0;
+      lastTs = now;
+      if (smoothFrames >= 2) show();
+      else requestAnimationFrame(step);
+    };
+    btn.style.setProperty("opacity", "0");
+    requestAnimationFrame(step);
+    syncCheck = false;
+  }
+
   function makeButton() {
     const btnX = GM_getValue("btnX", null), btnY = GM_getValue("btnY", null);
     const sz = getBtnSize();
@@ -4077,11 +4246,9 @@
       display: "flex", "align-items": "center", "justify-content": "center",
       cursor: "pointer", "user-select": "none",
       "box-shadow": "0 2px 10px rgba(0,0,0,0.3)", "touch-action": "none",
-      transition: "transform .15s ease, box-shadow .15s ease",
     });
     btnEl = btn;
     clampButton(btnX, btnY); // 坐标可能来自更早、更大的视口:先钳制进当前视口再挂载
-    playAnim(btn, "pop");
     btn.title = localMode ? "Webbin 本地收集箱" : "Webbin 收集箱";
     btn.setAttribute("data-wi-ui", "1");
     btn.className = "wi-float-btn";
@@ -4095,8 +4262,6 @@
         togglePanel();
       });
     }
-    btn.addEventListener("mouseenter", () => { btn.style.setProperty("transform", "scale(1.08)"); btn.style.setProperty("box-shadow", "0 4px 16px rgba(0,0,0,0.35)"); });
-    btn.addEventListener("mouseleave", () => { btn.style.setProperty("transform", ""); btn.style.setProperty("box-shadow", "0 2px 10px rgba(0,0,0,0.3)"); });
 
     let drag = null;
     btn.addEventListener("pointerdown", (e) => {
@@ -4124,13 +4289,14 @@
       drag = null;
     });
     uiRoot().append(btn);
+    revealButtonWhenCalm(btn);
   }
 
   // ---------- 面板 ----------
 
   // 版本信息:油猴连云端时对照已连接 Worker 的 /userscript.user.js;扩展对照 GitHub Releases
   const SCRIPT_VERSION =
-    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.12.1";
+    (typeof GM_info !== "undefined" && GM_info.script && GM_info.script.version) || "0.12.2";
   const RELEASE_PAGE_URL = "https://github.com/MuYukk1/Webbin/releases/latest";
   const RELEASE_API_URL = "https://api.github.com/repos/MuYukk1/Webbin/releases/latest";
   let versionCache = null;
@@ -4154,7 +4320,7 @@
     }
   }
 
-  function initVersionFooter(el) {
+  function initVersionFooter(el, panel) {
     el.style.setProperty("color", C.sub);
     if (localMode) {
       el.replaceChildren(`Webbin 浏览器扩展 v${SCRIPT_VERSION}`);
@@ -4168,7 +4334,7 @@
         });
         return;
       }
-      setTimeout(() => {
+      afterPanelEnter(panel, () => {
         if (!el.isConnected) return;
         gmRequest(RELEASE_API_URL, { anonymous: true, timeout: 8000 })
           .then((r) => {
@@ -4186,12 +4352,12 @@
             }
           })
           .catch(() => {});
-      }, 240);
+      });
       return;
     }
 
     el.replaceChildren(`Webbin v${SCRIPT_VERSION}`);
-    setTimeout(() => {
+    afterPanelEnter(panel, () => {
       if (!el.isConnected) return;
       library?.info?.().then((info) => {
         if (!info?.connected || !info?.endpoint) return;
@@ -4216,26 +4382,118 @@
           })
           .catch(() => {});
       }).catch(() => {});
-    }, 240);
+    });
+  }
+
+  // 短时缓存关闭后的面板 DOM(45s),避免反复开关触发重复布局与重建;超时后彻底释放
+  const PANEL_CACHE_TTL = 45000;
+  let cachedPanel = null; // { overlay, url, title, timer }
+  let closingPanel = null; // { overlay, url, title, timer }
+
+  function isDescendant(ancestor, node) {
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentElement || cur.parent || null;
+    }
+    return false;
+  }
+
+  function discardCachedPanel() {
+    if (!cachedPanel) return;
+    clearTimeout(cachedPanel.timer);
+    const el = cachedPanel.overlay;
+    cachedPanel = null;
+    disposeGroupListeners(el);
+    if (batchSaveDom?.root && isDescendant(el, batchSaveDom.root)) batchSaveDom = null;
+    if (upBatchDom?.box && isDescendant(el, upBatchDom.box)) upBatchDom = null;
+  }
+
+  function stashClosedPanel(el, url, title) {
+    discardCachedPanel();
+    let expired = false;
+    const entry = { overlay: el, url, title, timer: 0 };
+    cachedPanel = entry;
+    entry.timer = setTimeout(() => {
+      expired = true;
+      if (cachedPanel === entry) discardCachedPanel();
+    }, PANEL_CACHE_TTL);
+    if (entry.timer && typeof entry.timer.unref === "function") entry.timer.unref();
+    if (expired && cachedPanel === entry) discardCachedPanel();
+  }
+
+  function takeReusablePanel() {
+    if (closingPanel) {
+      clearTimeout(closingPanel.timer);
+      const item = closingPanel;
+      closingPanel = null;
+      return item;
+    }
+    if (cachedPanel) {
+      clearTimeout(cachedPanel.timer);
+      const item = cachedPanel;
+      cachedPanel = null;
+      return item;
+    }
+    return null;
+  }
+
+  function rebindGroupListeners(node) {
+    if (node._bindGroupListener) node._bindGroupListener();
+    for (const child of node.children || []) rebindGroupListeners(child);
   }
 
   function togglePanel() {
     if (panelEl) { closePanel(); return; }
+    cancelRenderWarmup();
     initializePanel();
+    const reused = takeReusablePanel();
+    if (reused) {
+      const el = reused.overlay;
+      const panel = el._panel || el.lastChild;
+      el.style.removeProperty("transition");
+      el.style.removeProperty("opacity");
+      if (panel) {
+        panel.style.removeProperty("opacity");
+        panel.style.removeProperty("transform");
+      }
+      panelEl = el;
+      applyPanelPos(el);
+      playAnim(el, "fade");
+      playAnim(panel, "pop");
+      const samePage = reused.url === location.href && reused.title === document.title;
+      if (!samePage || currentTab !== "save") {
+        switchTab("save", { animateBody: false });
+      } else {
+        rebindGroupListeners(el);
+      }
+      if (!reused.fromClosing || !el.isConnected) uiRoot().append(el);
+      afterPanelEnter(panel, () => {
+        if (!groupsLoaded) loadGroups().catch(() => {});
+        library?.resume?.();
+      });
+      return;
+    }
     panelEl = buildPanel();
-    switchTab("save");
+    const panel = panelEl._panel || panelEl.lastChild;
+    switchTab("save", { animateBody: false, deferGroupLoad: true });
     uiRoot().append(panelEl);
-    // 避开首帧进场动画（180ms），等面板稳态后再触发后台续传，防止与首帧合成争抢主线程
-    setTimeout(() => { if (panelEl) library?.resume?.(); }, 220);
+    // 面板入场动画真正完成后再拉取分组与触发后台续传,不与首帧合成争抢主线程
+    afterPanelEnter(panel, () => {
+      if (!groupsLoaded) loadGroups().catch(() => {});
+      library?.resume?.();
+    });
   }
 
   function closePanel() {
     if (!panelEl) return;
     const el = panelEl;
+    const closedUrl = location.href;
+    const closedTitle = document.title;
     panelEl = null; // 防止动画期间再次 toggle 复用同一个引用
     disposeGroupListeners(el);
     if (ANIM.fade && el.isConnected) {
-      const panel = el.lastChild;
+      const panel = el._panel || el.lastChild;
       if (panel) {
         panel.removeAttribute("data-wi-anim"); // 撤掉入场 animation,交给 transition 接管
         panel.style.setProperty("opacity", "0");
@@ -4243,9 +4501,19 @@
       }
       el.style.setProperty("transition", "opacity .18s ease");
       el.style.setProperty("opacity", "0");
-      setTimeout(() => el.remove(), 200);
+      let finished = false;
+      const entry = { overlay: el, url: closedUrl, title: closedTitle, timer: 0, fromClosing: true };
+      closingPanel = entry;
+      entry.timer = setTimeout(() => {
+        finished = true;
+        if (closingPanel === entry) closingPanel = null;
+        el.remove();
+        stashClosedPanel(el, closedUrl, closedTitle);
+      }, 200);
+      if (finished && closingPanel === entry) closingPanel = null;
     } else {
       el.remove();
+      stashClosedPanel(el, closedUrl, closedTitle);
     }
   }
 
@@ -4390,7 +4658,7 @@
       cursor: "grab", "user-select": "none", "touch-action": "none",
     }, brand, tabs);
     header.title = "拖动顶栏可自由调整面板位置";
-    const body = h("div", { flex: "1", overflow: "auto", padding: "14px", "overscroll-behavior": "contain" });
+    const body = h("div", { flex: "1", overflow: "auto", padding: "14px", "overscroll-behavior": "contain", contain: "layout style" });
     const footer = h("div", {
       display: "flex", "justify-content": "space-between", "align-items": "center",
       padding: "7px 15px", "border-top": `1px solid ${C.border}`,
@@ -4485,14 +4753,14 @@
     footer.append(version, overlay._positionHint);
     overlay.append(panel);
     applyPanelPos(overlay);
-    initVersionFooter(version);
+    initVersionFooter(version, panel);
     return overlay;
   }
 
-  function switchTab(key) {
+  function switchTab(key, opts = {}) {
     const overlay = panelEl;
     if (!overlay) return;
-    const panel = overlay.lastChild;
+    const panel = overlay._panel || overlay.lastChild;
     currentTab = key;
     for (const [k, b] of Object.entries(tabButtons)) {
       paintSegBtn(b, k === key);
@@ -4519,8 +4787,12 @@
       body.style.setProperty("overflow-y", "auto");
     }
     body.removeAttribute("data-wi-anim"); // 清掉上一 Tab 残留,毛玻璃栏不受常驻动画干扰
-    playAnim(body, "fade");
-    tabPages[key](body);
+    if (opts.animateBody !== false) playAnim(body, "fade");
+    if (key === "save") {
+      tabPages.save(body, { deferGroupLoad: Boolean(opts.deferGroupLoad) });
+    } else {
+      tabPages[key](body);
+    }
   }
 
   // ---- Tab: 当前页 ----
@@ -4979,42 +5251,6 @@
 
   function buildBatchSaveSection() {
     const st = batchSaveState;
-    const groupSelect = makeGroupSelect();
-    const ta = h("textarea", {
-      width: "100%", "box-sizing": "border-box", padding: "8px 10px",
-      "border-radius": "12px", border: `1px solid ${C.border}`,
-      background: C.surface, color: C.text, "font-size": "12px", resize: "vertical",
-      "font-family": "inherit", "line-height": "1.5", "min-height": "84px",
-    });
-    ta.rows = 4;
-    ta.placeholder = "每行一个网址,可混排网页和 B 站视频;也支持裸 BV 号。\nhttps://example.com/article\nhttps://www.bilibili.com/video/BV1xx411c7mD";
-    ta.value = st.draft;
-    ta.addEventListener("input", () => { st.draft = ta.value; paintBatchSave(); });
-
-    const startBtn = mkBtn("开始批量保存", C.accent, true, startBatchSaveFromUI);
-    const stopBtn = mkBtn("停止", C.danger, false, () => {
-      batchSaveState.cancel = true;
-      paintBatchSave();
-    });
-    stopBtn.style.setProperty("display", "none");
-    const clearBtn = mkBtn("清空", undefined, false, () => {
-      st.draft = "";
-      ta.value = "";
-      paintBatchSave();
-    });
-    const status = h("div", { "font-size": "12px", color: C.sub, "margin-top": "6px", "min-height": "16px" });
-    const report = h("div", { "margin-top": "4px", "max-height": "160px", overflow: "auto" });
-
-    const body = h("div", { "margin-top": "10px" },
-      ta,
-      h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "margin-top": "8px", "flex-wrap": "wrap" },
-        h("div", { display: "inline-flex", "align-items": "center", gap: "6px", "font-size": "12px", color: C.sub },
-          h("span", {}, "保存到分组"), groupSelect),
-        h("div", { display: "flex", gap: "6px", "flex-wrap": "wrap" }, startBtn, stopBtn, clearBtn)),
-      h("div", { "font-size": "11px", color: C.muted, "margin-top": "6px" },
-        `普通网页提取正文,B站视频抓字幕;重复网址自动去重,单次最多 ${BATCH_SAVE_MAX} 条。`),
-      status, report,
-    );
     const arrowHint = h("span", {
       padding: "3px 10px", "border-radius": "9999px", background: C.surface, border: `1px solid ${C.border}`,
       "font-size": "11px", color: C.sub, "font-weight": "500", "flex-shrink": "0",
@@ -5028,25 +5264,73 @@
       h("div", {},
         h("div", { "font-weight": "600", "font-size": "13px", color: C.text }, "批量保存多个网址(网页正文 / B站字幕)"),
         h("div", { "font-size": "11.5px", color: C.sub, "margin-top": "2px" }, "支持混排普通网页、B站视频、b23 短链与裸 BV 号，自动并发去重")),
-      arrowHint), body);
-    root.open = !!(st.open || st.running || st.checking);
+      arrowHint));
+
+    let built = false;
+    const ensureBody = () => {
+      if (built) return;
+      built = true;
+      const groupSelect = makeGroupSelect();
+      const ta = h("textarea", {
+        width: "100%", "box-sizing": "border-box", padding: "8px 10px",
+        "border-radius": "12px", border: `1px solid ${C.border}`,
+        background: C.surface, color: C.text, "font-size": "12px", resize: "vertical",
+        "font-family": "inherit", "line-height": "1.5", "min-height": "84px",
+      });
+      ta.rows = 4;
+      ta.placeholder = "每行一个网址,可混排网页和 B 站视频;也支持裸 BV 号。\nhttps://example.com/article\nhttps://www.bilibili.com/video/BV1xx411c7mD";
+      ta.value = st.draft;
+      ta.addEventListener("input", () => { st.draft = ta.value; paintBatchSave(); });
+
+      const startBtn = mkBtn("开始批量保存", C.accent, true, startBatchSaveFromUI);
+      const stopBtn = mkBtn("停止", C.danger, false, () => {
+        batchSaveState.cancel = true;
+        paintBatchSave();
+      });
+      stopBtn.style.setProperty("display", "none");
+      const clearBtn = mkBtn("清空", undefined, false, () => {
+        st.draft = "";
+        ta.value = "";
+        paintBatchSave();
+      });
+      const status = h("div", { "font-size": "12px", color: C.sub, "margin-top": "6px", "min-height": "16px" });
+      const report = h("div", { "margin-top": "4px", "max-height": "160px", overflow: "auto" });
+
+      const body = h("div", { "margin-top": "10px" },
+        ta,
+        h("div", { display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px", "margin-top": "8px", "flex-wrap": "wrap" },
+          h("div", { display: "inline-flex", "align-items": "center", gap: "6px", "font-size": "12px", color: C.sub },
+            h("span", {}, "保存到分组"), groupSelect),
+          h("div", { display: "flex", gap: "6px", "flex-wrap": "wrap" }, startBtn, stopBtn, clearBtn)),
+        h("div", { "font-size": "11px", color: C.muted, "margin-top": "6px" },
+          `普通网页提取正文,B站视频抓字幕;重复网址自动去重,单次最多 ${BATCH_SAVE_MAX} 条。`),
+        status, report,
+      );
+      root.append(body);
+      batchSaveDom = { root, ta, groupSelect, startBtn, stopBtn, clearBtn, status, report };
+      paintBatchSave();
+    };
+
+    const shouldOpen = !!(st.open || st.running || st.checking);
+    root.open = shouldOpen;
+    if (shouldOpen) ensureBody();
+    else batchSaveDom = null;
     root.addEventListener("toggle", () => {
       st.open = root.open;
       arrowHint.textContent = root.open ? "收起 ▴" : "展开 ▾";
+      if (root.open) ensureBody();
     });
-    batchSaveDom = { root, ta, groupSelect, startBtn, stopBtn, clearBtn, status, report };
-    paintBatchSave();
     return root;
   }
 
-  function buildSaveTab(outerBody) {
+  function buildSaveTab(outerBody, opts = {}) {
     const card = bento();
     outerBody.append(card);
     const body = card;
     const vp = getBiliVideoPage(); // 普通视频页(BV/av):提供字幕/评论抓取
     const space = getBiliSpacePage(); // UP 主空间页:提供按时间范围批量抓字幕
     const bili = isBiliPage();
-    const groupSelect = makeGroupSelect();
+    const groupSelect = makeGroupSelect(null, { deferLoad: Boolean(opts.deferGroupLoad) });
     const titleInput = mkInput(document.title.trim(), "输入或修改保存标题");
     titleInput.style.setProperty("background", C.surface);
 

@@ -11,7 +11,7 @@ import {
 import { createCloudFallback } from "./cloud-fallback.mjs";
 import { safeEqual, upgradeWebSocket } from "./ws.mjs";
 
-export const VERSION = "0.12.1";
+export const VERSION = "0.12.2";
 const HEARTBEAT_MS = 20000;
 const AUTH_TIMEOUT_MS = 5000;
 const RPC_TIMEOUT_MS = 180000;
